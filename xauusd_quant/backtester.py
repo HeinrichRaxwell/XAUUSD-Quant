@@ -1,277 +1,125 @@
-import pandas as pd
-import numpy as np
 import logging
+import numpy as np
+import pandas as pd
+
+from xauusd_quant.metrics import daily_sharpe, max_drawdown_pct, profit_factor, t_stat
+from xauusd_quant.monte_carlo import MonteCarloEngine  # noqa: F401  (satu mesin Monte Carlo untuk semua pemanggil)
+from xauusd_quant.risk import lot_for_risk, ratchet_stop
 
 logger = logging.getLogger(__name__)
 
+
 class XauBacktester:
+    """Backtest lilin OHLC (harga bid, seperti lilin MT5).
+
+    - Sinyal lilin t dieksekusi di harga BUKA lilin t+1.
+    - BUY masuk di ask (bid + spread) dan keluar di bid; SELL sebaliknya.
+    - Slippage selalu merugikan, dan acaknya memakai seed supaya hasil bisa diulang.
+    - Lilin yang dibuka melewati SL diisi di harga buka, bukan di harga SL.
+    - SL dan TP tersentuh di lilin yang sama dihitung SL (asumsi terburuk).
+    - Equity memuat posisi yang masih mengambang, jadi drawdown tidak terlalu kecil.
     """
-    Quantitative Backtest Engine for XAUUSD.
-    Executes trades based on strategy signals with realistic spread, slippage, and ATR-based risk management.
-    """
-    def __init__(
-        self,
-        initial_balance: float = 10000.0,
-        risk_per_trade: float = 0.01,  # 1% per trade
-        atr_multiplier_sl: float = 1.5,
-        atr_multiplier_tp: float = 3.0,
-        spread_usd: float = 0.30,       # $0.30 per oz (typical XAUUSD spread)
-        slippage_std_usd: float = 0.10  # Random slippage noise std
-    ):
-        self.initial_balance = initial_balance
+
+    def __init__(self, initial_balance: float = 10000.0, risk_per_trade: float = 0.01,
+                 atr_multiplier_sl: float = 1.5, atr_multiplier_tp: float = 1.6,
+                 spread_usd: float = 0.30, slippage_std_usd: float = 0.10,
+                 contract_size: float = 100.0, min_lot: float = 0.01, lot_step: float = 0.01,
+                 max_risk_per_trade: float = 0.03, trailing: bool = False, max_bars: int = 0, seed: int = 42):
+        self.initial_balance = float(initial_balance)
         self.risk_per_trade = risk_per_trade
         self.atr_multiplier_sl = atr_multiplier_sl
         self.atr_multiplier_tp = atr_multiplier_tp
         self.spread_usd = spread_usd
         self.slippage_std_usd = slippage_std_usd
+        self.contract_size = contract_size
+        self.min_lot = min_lot
+        self.lot_step = lot_step
+        self.max_risk_per_trade = max_risk_per_trade
+        self.trailing = trailing
+        self.max_bars = max_bars
+        self.seed = seed
 
     def generate_signals(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Aturan dasar EMA20/50 + RSI. Tidak dipakai kalau kolom Signal sudah ada."""
         df = df.copy()
-        df["Signal"] = 0
-
-        long_cond = (
-            (df["EMA20"] > df["EMA50"]) &
-            (df["RSI"] > 50) &
-            (df["RSI"] < 70)
-        )
-
-        # FIX: Short only when BEARISH trend confirmed — must not overlap with long_cond
-        short_cond = (
-            (df["EMA20"] < df["EMA50"]) &
-            (df["RSI"] > 30) &
-            (df["RSI"] < 50)
-        )
-
-        df.loc[long_cond, "Signal"] = 1
-        df.loc[short_cond & ~long_cond, "Signal"] = -1  # Never override a BUY signal
-
+        up, r = df["EMA20"] > df["EMA50"], df["RSI"]
+        df["Signal"] = np.where(up & (r > 50) & (r < 70), 1, np.where(~up & (r > 30) & (r < 50), -1, 0))
         return df
 
     def run_backtest(self, df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-        df = self.generate_signals(df)
-        balance = self.initial_balance
-        equity_curve = [balance]
-        trades = []
-        in_position = False
-        pos_type = None
-        entry_price = 0.0
-        sl_price = 0.0
-        tp_price = 0.0
-        position_size = 0.0
-        entry_time = None
+        if "Signal" not in df.columns:
+            df = self.generate_signals(df)
+        rng = np.random.default_rng(self.seed)
+        o, h, l, c = (df[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
+        atr, sig = df["ATR"].to_numpy(float), df["Signal"].to_numpy(int)
+        spread = df["Spread"].to_numpy(float) if "Spread" in df.columns else np.full(len(df), self.spread_usd)
+        slip = lambda: abs(rng.normal(0.0, self.slippage_std_usd)) if self.slippage_std_usd > 0 else 0.0
+
+        balance, skipped, pos, trades = self.initial_balance, 0, None, []
+        equity = np.empty(len(df))
+
+        def close(i, price, reason):
+            nonlocal balance, pos
+            gross = pos["side"] * (price - pos["entry"])
+            pnl = gross * pos["lot"] * self.contract_size
+            trades.append({"Entry_Time": pos["time"], "Exit_Time": df.index[i], "Type": "LONG" if pos["side"] > 0 else "SHORT",
+                           "Entry_Price": pos["entry"], "Exit_Price": price, "Lot": pos["lot"], "PnL_USD": pnl,
+                           "PnL_Pct": 100.0 * pnl / balance, "R": gross / pos["risk"], "Balance": balance + pnl, "Exit_Reason": reason})
+            balance += pnl
+            pos = None
 
         for i in range(len(df)):
-            row = df.iloc[i]
-            date = row.name if isinstance(row.name, (str, pd.Timestamp)) else i
-            close = row["Close"]
-            high = row["High"]
-            low = row["Low"]
-            atr = row["ATR"] if "ATR" in row and not np.isnan(row["ATR"]) else 5.0
-            sig = row["Signal"]
-
-            if in_position:
-                pnl = 0.0
-                closed = False
-
-                if pos_type == "LONG":
-                    if low <= sl_price:
-                        pnl = (sl_price - entry_price) * position_size
-                        closed = True
-                        exit_reason = "SL"
-                    elif high >= tp_price:
-                        pnl = (tp_price - entry_price) * position_size
-                        closed = True
-                        exit_reason = "TP"
-                elif pos_type == "SHORT":
-                    if high >= sl_price:
-                        pnl = (entry_price - sl_price) * position_size
-                        closed = True
-                        exit_reason = "SL"
-                    elif low <= tp_price:
-                        pnl = (entry_price - tp_price) * position_size
-                        closed = True
-                        exit_reason = "TP"
-
-                if closed:
-                    balance += pnl
-                    trades.append({
-                        "Entry_Time": entry_time,
-                        "Exit_Time": date,
-                        "Type": pos_type,
-                        "Entry_Price": entry_price,
-                        "PnL_USD": pnl,
-                        "Balance": balance,
-                        "Exit_Reason": exit_reason
-                    })
-                    in_position = False
-
-            if not in_position and sig != 0:
-                pos_type = "LONG" if sig == 1 else "SHORT"
-                risk_amount = balance * self.risk_per_trade
-                sl_dist = atr * self.atr_multiplier_sl
-                tp_dist = atr * self.atr_multiplier_tp
-
-                if pos_type == "LONG":
-                    entry_price = close + self.spread_usd + np.random.normal(0, self.slippage_std_usd)
-                    sl_price = entry_price - sl_dist
-                    tp_price = entry_price + tp_dist
+            ask = spread[i]
+            if pos is None and i > 0 and sig[i - 1] != 0 and np.isfinite(atr[i - 1]) and atr[i - 1] > 0:
+                side, dist = int(np.sign(sig[i - 1])), atr[i - 1] * self.atr_multiplier_sl
+                lot = lot_for_risk(balance, self.risk_per_trade, dist, self.contract_size, self.min_lot, self.lot_step,
+                                   max_risk_pct=self.max_risk_per_trade)
+                if lot <= 0:
+                    skipped += 1
                 else:
-                    entry_price = close - self.spread_usd - np.random.normal(0, self.slippage_std_usd)
-                    sl_price = entry_price + sl_dist
-                    tp_price = entry_price - tp_dist
-
-                position_size = risk_amount / sl_dist
-                entry_time = date
-                in_position = True
-
-            equity_curve.append(balance)
+                    entry = o[i] + ask + slip() if side > 0 else o[i] - slip()
+                    pos = dict(side=side, entry=entry, sl=entry - side * dist, tp=entry + side * atr[i - 1] * self.atr_multiplier_tp,
+                               lot=lot, risk=dist, time=df.index[i], bar=i)
+            if pos is not None:
+                s, off = pos["side"], (0.0 if pos["side"] > 0 else ask)   # SELL ditutup di ask
+                op, worst, best = o[i] + off, (l[i] if s > 0 else h[i]) + off, (h[i] if s > 0 else l[i]) + off
+                if i > pos["bar"] and s * (op - pos["sl"]) <= 0:
+                    close(i, op - s * slip(), "SL_GAP")
+                elif self.max_bars and i - pos["bar"] >= self.max_bars:
+                    close(i, op - s * slip(), "TIME")
+                elif s * (worst - pos["sl"]) <= 0:
+                    close(i, pos["sl"] - s * slip(), "SL")
+                elif s * (best - pos["tp"]) >= 0:
+                    close(i, pos["tp"], "TP")
+                elif self.trailing:
+                    new = ratchet_stop(s > 0, pos["entry"], c[i] + off, pos["sl"])
+                    pos["sl"] = new if new is not None else pos["sl"]
+            if pos is not None and i == len(df) - 1:
+                close(i, c[i] + (0.0 if pos["side"] > 0 else ask), "END")
+            floating = 0.0 if pos is None else pos["side"] * (c[i] + (0.0 if pos["side"] > 0 else ask) - pos["entry"]) * pos["lot"] * self.contract_size
+            equity[i] = balance + floating
+            if equity[i] <= 0:
+                logger.warning("[Backtest] Akun habis di %s", df.index[i])
+                if pos is not None:
+                    close(i, c[i] + (0.0 if pos["side"] > 0 else ask), "STOP_OUT")
+                equity[i:] = max(balance, 0.0)
+                break
 
         trades_df = pd.DataFrame(trades)
-        metrics = self._calculate_metrics(trades_df, equity_curve)
-        return trades_df, metrics
+        return trades_df, self._calculate_metrics(trades_df, pd.Series(equity, index=df.index), skipped)
 
-    def _calculate_metrics(self, trades_df: pd.DataFrame, equity_curve: list) -> dict:
+    def _calculate_metrics(self, trades_df: pd.DataFrame, equity: pd.Series, skipped: int = 0) -> dict:
+        base = {"Total_Trades": 0, "Win_Rate_%": 0.0, "Profit_Factor": 0.0, "Expectancy_R": 0.0, "T_Stat_R": 0.0, "Total_Return_%": 0.0,
+                "Max_Drawdown_%": 0.0, "Sharpe_Ratio": 0.0, "Final_Balance": round(self.initial_balance, 2),
+                "Skipped_Lot_Too_Risky": skipped, "Equity_Curve": [self.initial_balance]}
         if trades_df.empty:
-            return {"Total_Trades": 0, "Win_Rate_%": 0.0, "Profit_Factor": 0.0, "Total_Return_%": 0.0, "Max_Drawdown_%": 0.0, "Sharpe_Ratio": 0.0}
-
-        total_trades = len(trades_df)
-        winning_trades = len(trades_df[trades_df["PnL_USD"] > 0])
-        win_rate = (winning_trades / total_trades) * 100.0
-        
-        gross_profit = trades_df[trades_df["PnL_USD"] > 0]["PnL_USD"].sum()
-        gross_loss = abs(trades_df[trades_df["PnL_USD"] < 0]["PnL_USD"].sum())
-        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else np.nan
-
-        total_return_pct = ((equity_curve[-1] - self.initial_balance) / self.initial_balance) * 100.0
-
-        eq_arr = np.array(equity_curve)
-        peak = np.maximum.accumulate(eq_arr)
-        drawdowns = (eq_arr - peak) / peak * 100.0
-        max_drawdown = abs(np.min(drawdowns))
-
-        returns = pd.Series(equity_curve).pct_change().dropna()
-        # FIX: H1 data uses sqrt(252*24) annualization, not sqrt(252) which is for daily
-        annualization_factor = np.sqrt(252 * 24)
-        sharpe = (returns.mean() / returns.std() * annualization_factor) if returns.std() > 0 else 0.0
-
-        return {
-            "Total_Trades": total_trades,
-            "Win_Rate_%": round(win_rate, 2),
-            "Profit_Factor": round(profit_factor, 2) if not np.isnan(profit_factor) else "Inf",
-            "Total_Return_%": round(total_return_pct, 2),
-            "Max_Drawdown_%": round(max_drawdown, 2),
-            "Sharpe_Ratio": round(sharpe, 2),
-            "Final_Balance": round(equity_curve[-1], 2)
-        }
-
-
-class MonteCarloEngine:
-    """
-    Monte Carlo Simulation Engine for Gold Price Trajectories & Risk Testing.
-    Executes 10,000 Geometric Brownian Motion (GBM) price trajectory simulations in Gold USD ($/oz) units.
-    """
-    def __init__(self, initial_balance: float = 10000.0, ruin_threshold_pct: float = 30.0):
-        self.initial_balance = initial_balance
-        self.ruin_threshold = initial_balance * (1.0 - (ruin_threshold_pct / 100.0))
-
-    def run_price_monte_carlo(self, df: pd.DataFrame, forecast_bars: int = 10, num_simulations: int = 10000) -> dict:
-        """
-        Simulates 10,000 future Gold price paths starting from S_0 (current candle close).
-        S_{t+1} = S_t * exp( (mu - 0.5*sigma^2)*dt + sigma*sqrt(dt)*Z )
-        Returns P10 (Pesimis), P50 (Median), P90 (Optimis) in Gold USD ($/oz) units.
-        """
-        if df.empty or "Close" not in df.columns:
-            return {"P10_Price": 2000.0, "P50_Price": 2000.0, "P90_Price": 2000.0, "Price_Paths": []}
-
-        closes = df["Close"].values
-        s_0 = float(closes[-1])
-        times = df["time"].values if "time" in df.columns else df.index.values
-        last_ts = int(pd.to_datetime(times[-1]).timestamp()) if not isinstance(times[-1], (int, float, np.integer)) else int(times[-1])
-        
-        # Seed by bar timestamp for 100% chart & bot sync
-        np.random.seed(last_ts % 1000000)
-
-        # Calculate historical log returns drift (mu) and volatility (sigma) from last 100 bars
-        window_closes = closes[-100:] if len(closes) >= 100 else closes
-        log_returns = np.diff(np.log(window_closes))
-        mu = float(np.mean(log_returns))
-        sigma = float(np.std(log_returns)) + 1e-8
-        dt = 1.0
-
-        price_paths = np.zeros((num_simulations, forecast_bars + 1))
-        price_paths[:, 0] = s_0
-
-        for t in range(1, forecast_bars + 1):
-            z = np.random.normal(0, 1, num_simulations)
-            price_paths[:, t] = price_paths[:, t-1] * np.exp((mu - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * z)
-
-        final_prices = price_paths[:, -1]
-        p10_price = float(np.percentile(final_prices, 10))
-        p50_price = float(np.percentile(final_prices, 50))
-        p90_price = float(np.percentile(final_prices, 90))
-
-        return {
-            "S0_Current": s_0,
-            "P10_Price": round(p10_price, 2),
-            "P50_Price": round(p50_price, 2),
-            "P90_Price": round(p90_price, 2),
-            "Drift_Direction": "BUY" if p50_price >= s_0 else "SELL",
-            "Price_Paths": price_paths.tolist()
-        }
-
-    def run_trade_bootstrapping(self, trades_df: pd.DataFrame, num_simulations: int = 2000) -> dict:
-        if trades_df.empty or "PnL_USD" not in trades_df.columns:
-            return {
-                "Simulations_Run": num_simulations,
-                "Risk_of_Ruin_%": 0.0,
-                "VaR_95_%": 0.0,
-                "Median_Final_Balance": self.initial_balance,
-                "Max_Drawdown_P95_%": 0.0,
-                "Max_Drawdown_Median_%": 0.0,
-                "Equity_Curves": []
-            }
-
-        pnl_sequence = trades_df["PnL_USD"].values
-        n_trades = len(pnl_sequence)
-        
-        ruin_count = 0
-        final_balances = []
-        max_drawdowns = []
-        equity_curves = []
-
-        for s in range(num_simulations):
-            sampled_pnls = np.random.choice(pnl_sequence, size=n_trades, replace=True)
-            eq_curve = [self.initial_balance]
-            curr_bal = self.initial_balance
-            ruined = False
-
-            for pnl in sampled_pnls:
-                curr_bal += pnl
-                eq_curve.append(curr_bal)
-                if curr_bal <= self.ruin_threshold:
-                    ruined = True
-
-            if ruined:
-                ruin_count += 1
-
-            final_balances.append(curr_bal)
-            equity_curves.append(eq_curve)
-
-            eq_arr = np.array(eq_curve)
-            peak = np.maximum.accumulate(eq_arr)
-            dds = (eq_arr - peak) / peak * 100.0
-            max_drawdowns.append(abs(np.min(dds)))
-
-        risk_of_ruin = (ruin_count / num_simulations) * 100.0
-        var_95 = self.initial_balance - np.percentile(final_balances, 5)
-        var_95_pct = (var_95 / self.initial_balance) * 100.0
-
-        return {
-            "Simulations_Run": num_simulations,
-            "Risk_of_Ruin_%": round(risk_of_ruin, 2),
-            "VaR_95_%": round(var_95_pct, 2),
-            "Median_Final_Balance": round(float(np.median(final_balances)), 2),
-            "Max_Drawdown_P95_%": round(float(np.percentile(max_drawdowns, 95)), 2),
-            "Max_Drawdown_Median_%": round(float(np.median(max_drawdowns)), 2),
-            "Equity_Curves": equity_curves
-        }
+            return base
+        curve = np.r_[self.initial_balance, equity.to_numpy()]
+        final = float(trades_df["Balance"].iloc[-1])
+        sharpe = daily_sharpe(equity, self.initial_balance) if isinstance(equity.index, pd.DatetimeIndex) else float("nan")
+        base.update({"Total_Trades": len(trades_df), "Win_Rate_%": round(float((trades_df["PnL_USD"] > 0).mean() * 100), 2),
+                     "Profit_Factor": round(profit_factor(trades_df["PnL_USD"]), 2), "Expectancy_R": round(float(trades_df["R"].mean()), 3),
+                     "T_Stat_R": round(t_stat(trades_df["R"]), 2), "Total_Return_%": round((final / self.initial_balance - 1) * 100, 2),
+                     "Max_Drawdown_%": round(max_drawdown_pct(curve), 2), "Sharpe_Ratio": round(sharpe, 2),
+                     "Final_Balance": round(final, 2), "Equity_Curve": curve.tolist()})
+        return base

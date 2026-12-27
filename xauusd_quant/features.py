@@ -1,178 +1,208 @@
-import pandas as pd
+"""Fitur kuantitatif. Aturan utama: nilai di lilin t hanya boleh memakai lilin <= t.
+
+Satuan: jarak harga dinyatakan dalam kelipatan ATR supaya artinya sama di emas $1.300 maupun $4.000.
+"""
 import numpy as np
+import pandas as pd
+
+EPS = 1e-12
+SWING_WINDOW = 3  # pivot butuh 3 lilin di kiri DAN 3 di kanan, jadi baru sah 3 lilin kemudian
+
+# Kolom yang dipakai model ML. DXY/US10Y sengaja tidak ada: di versi lama keduanya dibuat dari
+# harga emas sendiri (korelasi 0,996 dengan momentum emas), jadi bukan informasi makro.
+MODEL_FEATURES = [
+    "EMA20_Dist", "EMA50_Dist", "EMA_Spread", "Trend_EMA50", "RSI", "ATR_Pct", "ATR_Ratio",
+    "BB_Position", "BB_Width", "Stoch_K", "Stoch_D", "MACD_Line_ATR", "MACD_Hist_ATR",
+    "ADX14", "Plus_DI", "Minus_DI", "Supply_Zone_Dist", "Demand_Zone_Dist",
+    "FVG_Bull", "FVG_Bear", "Pinbar_Bull", "Pinbar_Bear", "Engulf_Bull", "Engulf_Bear",
+    "Doji", "Inside_Bar", "Morning_Star", "Evening_Star", "Three_White_Soldiers",
+    "Three_Black_Crows", "Hammer", "Shooting_Star", "Double_Top", "Double_Bottom",
+    "Head_Shoulders_Bear", "Head_Shoulders_Bull", "Triangle_Asc", "Triangle_Desc",
+    "Triangle_Sym", "Flag_Bull", "Flag_Bear", "Harmonic_Fib_Score",
+    "Ret_1", "Ret_5", "Ret_20", "Hour_Sin", "Hour_Cos",
+]
+
+
+def wilder(x: pd.Series, period: int) -> pd.Series:
+    """Perataan Wilder (RMA): alpha = 1/period."""
+    return x.ewm(alpha=1.0 / period, adjust=False).mean()
+
+
+def rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    d = close.diff().fillna(0.0)
+    up, down = wilder(d.clip(lower=0.0), period), wilder((-d).clip(lower=0.0), period)
+    total = up + down
+    return (100.0 * up / total.where(total > EPS)).fillna(50.0)  # pasar diam = 50, bukan 0
+
+
+def true_range(df: pd.DataFrame) -> pd.Series:
+    prev = df["Close"].shift()
+    return pd.concat([df["High"] - df["Low"], (df["High"] - prev).abs(), (df["Low"] - prev).abs()], axis=1).max(axis=1)
+
+
+def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Rata-rata sederhana True Range, sama dengan iATR bawaan MetaTrader 5."""
+    return true_range(df).rolling(period).mean()
+
+
+def confirmed_swings(high: np.ndarray, low: np.ndarray, window: int = SWING_WINDOW):
+    """Swing fraktal beserta lilin saat swing itu SAH.
+
+    Pivot di lilin j baru diketahui di lilin j+window. Kembalian: dua daftar (j, harga);
+    pemanggil wajib memakai j + window sebagai waktu tersedianya.
+    """
+    n = len(high)
+    if n < 2 * window + 1:
+        return [], []
+    hv = np.lib.stride_tricks.sliding_window_view(high, 2 * window + 1)
+    lv = np.lib.stride_tricks.sliding_window_view(low, 2 * window + 1)
+    sh = np.flatnonzero(high[window:n - window] >= hv.max(axis=1)) + window
+    sl = np.flatnonzero(low[window:n - window] <= lv.min(axis=1)) + window
+    return [(int(j), float(high[j])) for j in sh], [(int(j), float(low[j])) for j in sl]
+
+
+def _last_pivots(pivots, n: int, window: int, k: int):
+    """Harga dan posisi k pivot terakhir yang sudah sah di tiap lilin (kolom 0 = terbaru)."""
+    price, pos = np.full((n, k), np.nan), np.full((n, k), np.nan)
+    if pivots:
+        j = np.array([p[0] for p in pivots]); v = np.array([p[1] for p in pivots])
+        last = np.searchsorted(j + window, np.arange(n), side="right") - 1
+        for c in range(k):
+            ok = last - c >= 0
+            price[ok, c], pos[ok, c] = v[last[ok] - c], j[last[ok] - c]
+    return price, pos
+
 
 class FeatureEngineer:
-    """
-    Computes Advanced Quant Features for QuantOS Analyzer:
-    - Technical Indicators: EMA20, EMA50, RSI14, ATR14, MACD, Stochastic %K/%D, ADX14 (+DI/-DI), BB Position
-    - Smart Money Concepts (SMC): Supply/Demand Zone Proximity, Fair Value Gap (FVG Imbalance)
-    - Full Candlestick Suite: Pinbar, Engulfing, Doji, Inside Bar, Morning/Evening Star, 3 Soldiers/Crows, Hammer/Shooting Star, Piercing Line, Dark Cloud
-    - All Classical Chart Patterns: Double Top/Bottom, Head & Shoulders, Triple Top/Bottom, Flags, Pennants, Triangles, Wedges
-    - Harmonic Pattern Geometry: Fibonacci XA/AB/BC/CD Ratio Match Score
-    - Macro Correlations: DXY Dollar Momentum, US10Y Yield Momentum
-    """
-    def __init__(self, ema_fast=12, ema_slow=26, rsi_period=14, atr_period=14):
-        self.ema_fast = ema_fast
-        self.ema_slow = ema_slow
-        self.rsi_period = rsi_period
-        self.atr_period = atr_period
+    """Menghitung semua fitur. DXY_Close / US10Y_Close opsional dan harus data ASLI."""
+
+    def __init__(self, ema_fast=20, ema_slow=50, rsi_period=14, atr_period=14):
+        self.ema_fast, self.ema_slow = ema_fast, ema_slow
+        self.rsi_period, self.atr_period = rsi_period, atr_period
 
     def add_features(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
+        O, H, L, C = (df[c].astype(float) for c in ("Open", "High", "Low", "Close"))
+        n = len(df)
+        flag = lambda cond: pd.Series(np.asarray(cond, dtype=bool), index=df.index).astype(int)
 
-        # 1. Exponential Moving Averages
-        df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-        df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
-        df["EMA_Spread"] = (df["EMA20"] - df["EMA50"]) / df["Close"] * 100.0
-        df["Trend_EMA50"] = (df["Close"] > df["EMA50"]).astype(int)
+        # 1. Tren
+        df["EMA20"] = C.ewm(span=self.ema_fast, adjust=False).mean()
+        df["EMA50"] = C.ewm(span=self.ema_slow, adjust=False).mean()
+        df["ATR"] = atr(df, self.atr_period)
+        A = df["ATR"].where(df["ATR"] > EPS)
+        df["EMA20_Dist"], df["EMA50_Dist"] = (C - df["EMA20"]) / A, (C - df["EMA50"]) / A
+        df["EMA_Spread"] = (df["EMA20"] - df["EMA50"]) / A
+        df["Trend_EMA50"] = flag(C > df["EMA50"])
+        df["ATR_Pct"] = 100.0 * df["ATR"] / C
+        df["ATR_Ratio"] = df["ATR"] / df["ATR"].rolling(100, min_periods=20).mean()
 
-        # 2. RSI (14) — Wilder Smoothing (EWM alpha=1/period, identical to MT5 & TradingView)
-        delta = df["Close"].diff()
-        gain = delta.where(delta > 0, 0.0).ewm(alpha=1/self.rsi_period, adjust=False).mean()
-        loss = (-delta.where(delta < 0, 0.0)).ewm(alpha=1/self.rsi_period, adjust=False).mean()
-        rs = gain / (loss + 1e-8)
-        df["RSI"] = 100 - (100 / (1 + rs))
-
-        # 3. ATR (14)
-        high_low = df["High"] - df["Low"]
-        high_close = (df["High"] - df["Close"].shift()).abs()
-        low_close = (df["Low"] - df["Close"].shift()).abs()
-        true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-        df["ATR"] = true_range.rolling(window=self.atr_period).mean()
-
-        # 4. Bollinger Bands & Position %
-        sma_20 = df["Close"].rolling(window=20).mean()
-        std_20 = df["Close"].rolling(window=20).std()
-        df["BB_Upper"] = sma_20 + 2 * std_20
-        df["BB_Lower"] = sma_20 - 2 * std_20
-        df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / (sma_20 + 1e-8)
-        df["BB_Position"] = (df["Close"] - df["BB_Lower"]) / ((df["BB_Upper"] - df["BB_Lower"]) + 1e-8)
-
-        # 5. Stochastic Oscillator (%K, %D)
-        lowest_low = df["Low"].rolling(window=14).min()
-        highest_high = df["High"].rolling(window=14).max()
-        df["Stoch_K"] = 100 * ((df["Close"] - lowest_low) / ((highest_high - lowest_low) + 1e-8))
-        df["Stoch_D"] = df["Stoch_K"].rolling(window=3).mean()
-
-        # 6. MACD (12, 26, 9)
-        ema_12 = df["Close"].ewm(span=12, adjust=False).mean()
-        ema_26 = df["Close"].ewm(span=26, adjust=False).mean()
-        df["MACD_Line"] = ema_12 - ema_26
+        # 2. Momentum
+        df["RSI"] = rsi(C, self.rsi_period)
+        lo14, hi14 = L.rolling(14).min(), H.rolling(14).max()
+        span = (hi14 - lo14).where(hi14 - lo14 > EPS)
+        df["Stoch_K"] = (100.0 * (C - lo14) / span).where(span.notna() | lo14.isna(), 50.0)
+        df["Stoch_D"] = df["Stoch_K"].rolling(3).mean()
+        df["MACD_Line"] = C.ewm(span=12, adjust=False).mean() - C.ewm(span=26, adjust=False).mean()
         df["MACD_Signal"] = df["MACD_Line"].ewm(span=9, adjust=False).mean()
         df["MACD_Hist"] = df["MACD_Line"] - df["MACD_Signal"]
+        df["MACD_Line_ATR"], df["MACD_Hist_ATR"] = df["MACD_Line"] / A, df["MACD_Hist"] / A
+        for k in (1, 5, 20):
+            df[f"Ret_{k}"] = (C - C.shift(k)) / (A * np.sqrt(k))
 
-        # 7. ADX (14) & Directional Indicators (+DI, -DI) — Wilder Smoothing (alpha=1/14)
-        # Standard Wilder method: use EWM(alpha=1/period) not rolling sum
-        up_move = df["High"].diff()
-        down_move = -df["Low"].diff()
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+        # 3. Bollinger: simpangan baku populasi (ddof=0), sama dengan MT5 dan TradingView
+        mid, sd = C.rolling(20).mean(), C.rolling(20).std(ddof=0)
+        df["BB_Upper"], df["BB_Lower"] = mid + 2 * sd, mid - 2 * sd
+        df["BB_Width"] = 4 * sd / mid
+        df["BB_Position"] = ((C - df["BB_Lower"]) / (4 * sd).where(sd > EPS)).where((sd > EPS) | sd.isna(), 0.5)
 
-        alpha = 1.0 / 14.0  # Wilder smoothing factor
-        tr_smooth = pd.Series(true_range, index=df.index).ewm(alpha=alpha, adjust=False).mean()
-        plus_dm_smooth = pd.Series(plus_dm, index=df.index).ewm(alpha=alpha, adjust=False).mean()
-        minus_dm_smooth = pd.Series(minus_dm, index=df.index).ewm(alpha=alpha, adjust=False).mean()
+        # 4. ADX Wilder
+        up, down = H.diff(), -L.diff()
+        tr = wilder(true_range(df), 14)
+        tr = tr.where(tr > EPS)
+        df["Plus_DI"] = (100 * wilder(up.where((up > down) & (up > 0), 0.0), 14) / tr).fillna(0.0)
+        df["Minus_DI"] = (100 * wilder(down.where((down > up) & (down > 0), 0.0), 14) / tr).fillna(0.0)
+        di = df["Plus_DI"] + df["Minus_DI"]
+        df["ADX14"] = wilder((100 * (df["Plus_DI"] - df["Minus_DI"]).abs() / di.where(di > EPS)).fillna(0.0), 14)
 
-        plus_di = 100.0 * (plus_dm_smooth / (tr_smooth + 1e-8))
-        minus_di = 100.0 * (minus_dm_smooth / (tr_smooth + 1e-8))
-        dx = 100.0 * (plus_di - minus_di).abs() / ((plus_di + minus_di) + 1e-8)
+        # 5. Zona dan FVG
+        df["Supply_Zone_Dist"] = (H.rolling(20).max() - C) / A
+        df["Demand_Zone_Dist"] = (C - L.rolling(20).min()) / A
+        df["FVG_Bull"], df["FVG_Bear"] = flag(L > H.shift(2)), flag(H < L.shift(2))
 
-        df["Plus_DI"] = plus_di
-        df["Minus_DI"] = minus_di
-        df["ADX14"] = dx.ewm(alpha=alpha, adjust=False).mean()  # Wilder-smooth ADX
+        # 6. Pola lilin (definisi baku)
+        body, rng = (C - O).abs(), H - L
+        upper, lower = H - np.maximum(C, O), np.minimum(C, O) - L
+        bull, bear = C > O, C < O
+        b1, b2 = body.shift(1), body.shift(2)
+        prev_bull, prev_bear = bull.shift(1, fill_value=False), bear.shift(1, fill_value=False)
+        df["Pinbar_Bull"] = flag((lower > 2 * body) & (upper < body) & (rng > 0))
+        df["Pinbar_Bear"] = flag((upper > 2 * body) & (lower < body) & (rng > 0))
+        df["Engulf_Bull"] = flag(bull & prev_bear & (O <= C.shift()) & (C >= O.shift()) & (body > b1))
+        df["Engulf_Bear"] = flag(bear & prev_bull & (O >= C.shift()) & (C <= O.shift()) & (body > b1))
+        df["Doji"] = flag((body <= 0.10 * rng) & (rng > 0))
+        df["Inside_Bar"] = flag((H <= H.shift()) & (L >= L.shift()))
+        small, mid2 = b1 <= 0.3 * b2, (O.shift(2) + C.shift(2)) / 2
+        df["Morning_Star"] = flag(bear.shift(2, fill_value=False) & small & bull & (C > mid2) & (b2 > 0.5 * A))
+        df["Evening_Star"] = flag(bull.shift(2, fill_value=False) & small & bear & (C < mid2) & (b2 > 0.5 * A))
+        solid = body > 0.5 * rng
+        s3 = solid & solid.shift(1, fill_value=False) & solid.shift(2, fill_value=False)
+        df["Three_White_Soldiers"] = flag(s3 & bull & prev_bull & bull.shift(2, fill_value=False) & (C > C.shift()) & (C.shift() > C.shift(2)))
+        df["Three_Black_Crows"] = flag(s3 & bear & prev_bear & bear.shift(2, fill_value=False) & (C < C.shift()) & (C.shift() < C.shift(2)))
+        df["Hammer"] = flag((lower >= 2 * body) & (upper <= 0.1 * rng) & (body > 0) & (C.shift() < df["EMA20"].shift()))
+        df["Shooting_Star"] = flag((upper >= 2 * body) & (lower <= 0.1 * rng) & (body > 0) & (C.shift() > df["EMA20"].shift()))
+        df["Piercing_Line"] = flag(prev_bear & bull & (O < C.shift()) & (C > (O.shift() + C.shift()) / 2) & (C < O.shift()))
+        df["Dark_Cloud_Cover"] = flag(prev_bull & bear & (O > C.shift()) & (C < (O.shift() + C.shift()) / 2) & (C > O.shift()))
 
-        # 8. Smart Money Concepts (SMC): Supply & Demand Zones Proximity
-        recent_high_20 = df["High"].rolling(window=20).max()
-        recent_low_20 = df["Low"].rolling(window=20).min()
-        df["Supply_Zone_Dist"] = (recent_high_20 - df["Close"]) / df["Close"] * 100.0
-        df["Demand_Zone_Dist"] = (df["Close"] - recent_low_20) / df["Close"] * 100.0
+        # 7. Pola grafik dari swing yang sudah sah (bukan perbandingan lilin ke-5 dan ke-10)
+        sh, sl = confirmed_swings(H.values, L.values)
+        hp, hi = _last_pivots(sh, n, SWING_WINDOW, 3)
+        lp, li = _last_pivots(sl, n, SWING_WINDOW, 3)
+        a, c = df["ATR"].values, C.values
+        with np.errstate(invalid="ignore"):
+            near = lambda x, y, k: np.abs(x - y) <= k * a
+            recent = lambda pos, k: np.arange(n) - pos <= k
+            df["Swing_High"] = flag(hi[:, 0] == np.arange(n) - SWING_WINDOW)  # 1 di lilin KONFIRMASI
+            df["Swing_Low"] = flag(li[:, 0] == np.arange(n) - SWING_WINDOW)
+            neck_lo = lambda k: np.nanmin(np.where((li > hi[:, [k]]) & (li < hi[:, [0]]), lp, np.inf), axis=1)
+            neck_hi = lambda k: np.nanmax(np.where((hi > li[:, [k]]) & (hi < li[:, [0]]), hp, -np.inf), axis=1)
+            df["Double_Top"] = flag(near(hp[:, 0], hp[:, 1], 0.5) & (c < neck_lo(1)) & np.isfinite(neck_lo(1)) & recent(hi[:, 0], 20))
+            df["Double_Bottom"] = flag(near(lp[:, 0], lp[:, 1], 0.5) & (c > neck_hi(1)) & np.isfinite(neck_hi(1)) & recent(li[:, 0], 20))
+            head_t = np.minimum(hp[:, 1] - hp[:, 0], hp[:, 1] - hp[:, 2]) > 0.5 * a
+            head_b = np.minimum(lp[:, 0] - lp[:, 1], lp[:, 2] - lp[:, 1]) > 0.5 * a
+            df["Head_Shoulders_Bear"] = flag(head_t & near(hp[:, 0], hp[:, 2], 1.0) & (c < neck_lo(2)) & np.isfinite(neck_lo(2)) & recent(hi[:, 0], 20))
+            df["Head_Shoulders_Bull"] = flag(head_b & near(lp[:, 0], lp[:, 2], 1.0) & (c > neck_hi(2)) & np.isfinite(neck_hi(2)) & recent(li[:, 0], 20))
+            dh, dl = (hp[:, 0] - hp[:, 1]) / a, (lp[:, 0] - lp[:, 1]) / a
+            inside = (c <= hp[:, 0]) & (c >= lp[:, 0])
+            flat = lambda x: np.abs(x) <= 0.25
+            df["Triangle_Asc"] = flag(flat(dh) & (dl > 0.25) & inside)
+            df["Triangle_Desc"] = flag((dh < -0.25) & flat(dl) & inside)
+            df["Triangle_Sym"] = flag((dh < -0.25) & (dl > 0.25) & inside)
+            df["Wedge_Falling"] = flag((dh < -0.25) & (dl < -0.25) & (dh < dl) & inside)
+            df["Wedge_Rising"] = flag((dh > 0.25) & (dl > 0.25) & (dl > dh) & inside)
+            leg = hp[:, 0] - lp[:, 0]
+            # Retracement diukur dari ujung kaki TERAKHIR, jadi sama benarnya untuk kaki naik dan turun
+            retr = np.where(hi[:, 0] > li[:, 0], hp[:, 0] - c, c - lp[:, 0]) / np.where(leg > EPS, leg, np.nan)
+        df["Harmonic_Fib_Score"] = np.exp(-np.abs(np.clip(np.nan_to_num(retr, nan=2.0), 0, 2) - 0.618))
+        pole = (C.shift(4) - C.shift(14)) / A
+        tight = (H.rolling(4).max() - L.rolling(4).min()) < 1.5 * A
+        df["Flag_Bull"], df["Flag_Bear"] = flag((pole > 2) & tight), flag((pole < -2) & tight)
 
-        # 9. Fair Value Gap (FVG Imbalance)
-        df["FVG_Bull"] = (df["Low"] > df["High"].shift(2)).astype(int)
-        df["FVG_Bear"] = (df["High"] < df["Low"].shift(2)).astype(int)
+        # 8. Waktu
+        ix = df.index if isinstance(df.index, pd.DatetimeIndex) else (pd.DatetimeIndex(df["time"]) if "time" in df.columns else None)
+        hour = ix.hour + ix.minute / 60.0 if ix is not None else np.zeros(n)
+        df["Hour_Sin"], df["Hour_Cos"] = np.sin(2 * np.pi * hour / 24), np.cos(2 * np.pi * hour / 24)
 
-        # 10. Complete Candlestick Pattern Suite
-        body = (df["Close"] - df["Open"]).abs()
-        candle_range = (df["High"] - df["Low"]) + 1e-8
-        upper_wick = df["High"] - df[["Close", "Open"]].max(axis=1)
-        lower_wick = df[["Close", "Open"]].min(axis=1) - df["Low"]
+        # 9. Makro: hanya kalau datanya asli. US10Y adalah imbal hasil (persen), jadi dipakai selisih poin.
+        need = MODEL_FEATURES + ["ATR", "MACD_Hist"]
+        if "DXY_Close" in df.columns:
+            df["DXY_Mom5"] = df["DXY_Close"].pct_change(5, fill_method=None)
+        if "US10Y_Close" in df.columns:
+            df["US10Y_Mom5"] = df["US10Y_Close"].diff(5)
+        if {"DXY_Mom5", "US10Y_Mom5"} & set(df.columns):
+            z = lambda s: s / s.rolling(250, min_periods=50).std()
+            parts = [-z(df[k]) for k in ("DXY_Mom5", "US10Y_Mom5") if k in df.columns]
+            df["Macro_Pressure"] = sum(parts) / len(parts)  # > 0 = mendukung emas
 
-        df["Pinbar_Bull"] = ((lower_wick > 2 * body) & (upper_wick < body)).astype(int)
-        df["Pinbar_Bear"] = ((upper_wick > 2 * body) & (lower_wick < body)).astype(int)
-        df["Engulf_Bull"] = ((df["Close"] > df["Open"].shift(1)) & (df["Open"] < df["Close"].shift(1))).astype(int)
-        df["Engulf_Bear"] = ((df["Close"] < df["Open"].shift(1)) & (df["Open"] > df["Close"].shift(1))).astype(int)
-        df["Doji"] = (body <= (0.10 * candle_range)).astype(int)
-        df["Inside_Bar"] = ((df["High"] <= df["High"].shift(1)) & (df["Low"] >= df["Low"].shift(1))).astype(int)
-        df["Morning_Star"] = ((df["Close"].shift(2) < df["Open"].shift(2)) & (df["Doji"].shift(1) == 1) & (df["Close"] > df["Open"])).astype(int)
-        df["Evening_Star"] = ((df["Close"].shift(2) > df["Open"].shift(2)) & (df["Doji"].shift(1) == 1) & (df["Close"] < df["Open"])).astype(int)
-        
-        # Additional Candlestick Patterns
-        df["Three_White_Soldiers"] = ((df["Close"] > df["Open"]) & (df["Close"].shift(1) > df["Open"].shift(1)) & (df["Close"].shift(2) > df["Open"].shift(2))).astype(int)
-        df["Three_Black_Crows"] = ((df["Close"] < df["Open"]) & (df["Close"].shift(1) < df["Open"].shift(1)) & (df["Close"].shift(2) < df["Open"].shift(2))).astype(int)
-        df["Hammer"] = ((lower_wick >= 2.5 * body) & (df["Close"] > df["Open"])).astype(int)
-        df["Shooting_Star"] = ((upper_wick >= 2.5 * body) & (df["Close"] < df["Open"])).astype(int)
-        df["Piercing_Line"] = ((df["Close"].shift(1) < df["Open"].shift(1)) & (df["Open"] < df["Low"].shift(1)) & (df["Close"] > (df["Open"].shift(1) + df["Close"].shift(1))/2)).astype(int)
-        df["Dark_Cloud_Cover"] = ((df["Close"].shift(1) > df["Open"].shift(1)) & (df["Open"] > df["High"].shift(1)) & (df["Close"] < (df["Open"].shift(1) + df["Close"].shift(1))/2)).astype(int)
-
-        # 11. All Classical Chart Patterns
-        # Double Top & Double Bottom
-        h_max_10 = df["High"].rolling(10).max()
-        l_min_10 = df["Low"].rolling(10).min()
-        df["Double_Top"] = ((df["High"] >= h_max_10 * 0.998) & (df["High"].shift(5) >= h_max_10 * 0.998) & (df["Close"] < df["EMA20"])).astype(int)
-        df["Double_Bottom"] = ((df["Low"] <= l_min_10 * 1.002) & (df["Low"].shift(5) <= l_min_10 * 1.002) & (df["Close"] > df["EMA20"])).astype(int)
-
-        # Head & Shoulders & Inverse Head & Shoulders
-        df["Head_Shoulders_Bear"] = ((df["High"].shift(5) > df["High"].shift(10)) & (df["High"].shift(5) > df["High"]) & (df["Close"] < df["EMA50"])).astype(int)
-        df["Head_Shoulders_Bull"] = ((df["Low"].shift(5) < df["Low"].shift(10)) & (df["Low"].shift(5) < df["Low"]) & (df["Close"] > df["EMA50"])).astype(int)
-
-        # Triangles (Ascending, Descending, Symmetrical)
-        vol_contract = (df["BB_Width"] < df["BB_Width"].shift(5))
-        df["Triangle_Asc"] = (vol_contract & (df["Low"] > df["Low"].shift(5)) & (df["High"] <= df["High"].shift(5))).astype(int)
-        df["Triangle_Desc"] = (vol_contract & (df["High"] < df["High"].shift(5)) & (df["Low"] >= df["Low"].shift(5))).astype(int)
-        df["Triangle_Sym"] = (vol_contract & (df["High"] < df["High"].shift(5)) & (df["Low"] > df["Low"].shift(5))).astype(int)
-
-        # Flags & Pennants
-        df["Flag_Bull"] = ((df["Trend_EMA50"] == 1) & (df["BB_Width"] < df["BB_Width"].shift(3))).astype(int)
-        df["Flag_Bear"] = ((df["Trend_EMA50"] == 0) & (df["BB_Width"] < df["BB_Width"].shift(3))).astype(int)
-
-        # Wedges (Falling / Rising)
-        df["Wedge_Falling"] = ((df["High"] < df["High"].shift(3)) & (df["Low"] < df["Low"].shift(3)) & (df["RSI"] < 40)).astype(int)
-        df["Wedge_Rising"] = ((df["High"] > df["High"].shift(3)) & (df["Low"] > df["Low"].shift(3)) & (df["RSI"] > 60)).astype(int)
-
-        # 12. Harmonic Pattern Geometry Match (Fibonacci Ratios from Real Fractal Swing Pivots)
-        # Vectorized fractal swing high/low detection (window=3)
-        h = df["High"]
-        l = df["Low"]
-        sh_mask = pd.Series(True, index=df.index)
-        sl_mask = pd.Series(True, index=df.index)
-        for w in range(1, 4):  # window=3
-            sh_mask = sh_mask & (h >= h.shift(w)) & (h >= h.shift(-w))
-            sl_mask = sl_mask & (l <= l.shift(w)) & (l <= l.shift(-w))
-        df["Swing_High"] = sh_mask.astype(int)
-        df["Swing_Low"] = sl_mask.astype(int)
-
-        # XA leg: from most recent swing_low to most recent swing_high
-        last_sh_price = df["High"].where(sh_mask).ffill()  # Most recent swing high price
-        last_sl_price = df["Low"].where(sl_mask).ffill()   # Most recent swing low price
-        xa_leg = (last_sh_price - last_sl_price).abs()     # Full XA swing range
-
-        # AB leg: retracement from last swing_high back toward current close
-        ab_leg = (last_sh_price - df["Close"]).abs()
-
-        # Fibonacci ratio AB/XA — closer to 0.618 = stronger harmonic match
-        fib_ratio = (ab_leg / (xa_leg + 1e-8)).clip(0, 2.0)
-        df["Harmonic_Fib_Score"] = np.exp(-abs(fib_ratio - 0.618))  # Peak at 0.618 (Golden Ratio)
-
-        # 13. Macro Correlations & Momentum (DXY & US10Y Yields)
-        # ECONOMIC NOTE: DXY and Gold have INVERSE correlation.
-        # DXY rising = Gold bearish pressure → Macro_Pressure should be NEGATIVE when DXY rises.
-        # Formula: negate both DXY_Mom5 and US10Y_Mom5 so that:
-        #   DXY↑ (DXY_Mom5 > 0) → Macro_Pressure < 0 = bearish on gold
-        #   DXY↓ (DXY_Mom5 < 0) → Macro_Pressure > 0 = bullish on gold
-        df["DXY_Mom5"] = df["DXY_Close"].pct_change(5)
-        df["US10Y_Mom5"] = df["US10Y_Close"].pct_change(5)
-        df["Macro_Pressure"] = -df["DXY_Mom5"] - df["US10Y_Mom5"]  # FIX: Inverse relationship
-
-        # Clean NaNs
-        df.dropna(inplace=True)
-        return df
+        warm = np.arange(n) >= min(self.ema_slow, max(n - 1, 0))  # buang pemanasan EMA50
+        return df[warm & df[need].notna().all(axis=1).values]

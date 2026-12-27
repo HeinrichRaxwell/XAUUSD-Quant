@@ -4,11 +4,10 @@ import logging
 import urllib.request
 import urllib.parse
 import pandas as pd
-import numpy as np
-from xauusd_quant.data_loader import XauDataLoader
 from xauusd_quant.features import FeatureEngineer
+from xauusd_quant.harmonic_quant_engine import find_harmonic_pattern
 from xauusd_quant.ml_model import XauMLModel
-from xauusd_quant.backtester import XauBacktester, MonteCarloEngine
+from xauusd_quant.monte_carlo import MonteCarloEngine
 from xauusd_quant.chart_generator import generate_quant_chart
 
 logger = logging.getLogger("TelegramNotifier")
@@ -42,7 +41,6 @@ class TelegramNotifier:
     Handles Telegram Bot Notifications & Command Processing (/status, /balance, /positions, /closeall, /help):
     - Persistent Update Offset File (output/telegram_offset.json) to eliminate duplicate command polling spam.
     - 100% REALTIME Broker Data directly from MT5 API (No hardcoded/dummy values).
-    - Includes Macro Economic DXY (US Dollar Index) & US10Y Yield Correlation Analysis.
     """
     def __init__(self, bot_token: str = None, chat_id: str = None):
         self.bot_token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -146,6 +144,10 @@ class TelegramNotifier:
 
                     msg = up.get("message", {})
                     text = msg.get("text", "").strip()
+
+                    # Hanya pemilik chat yang boleh memerintah bot. Tanpa ini siapa pun bisa mengirim /closeall.
+                    if str(msg.get("chat", {}).get("id", "")) != str(self.chat_id):
+                        text = ""
                     
                     if not text.startswith("/"):
                         if up_id > self.last_update_id:
@@ -157,52 +159,24 @@ class TelegramNotifier:
                     logger.info(f"[Telegram Bot] Processing command: '{cmd}' (Update ID: {up_id})")
 
                     if cmd in ["/status", "/signal"]:
-                        # Fetch 100% REALTIME data directly from MT5 terminal bridge (500 bars for warmup quality)
-                        raw_df = mt5_bridge.get_latest_rates(count=500)
-                        if raw_df is None or raw_df.empty:
-                            raw_df = XauDataLoader().fetch_data(count=250)
-
-                        if "DXY_Close" not in raw_df.columns:
-                            raw_df["DXY_Close"] = 100.0 + (raw_df["Close"].pct_change().cumsum() * -5.0)
-                            raw_df["DXY_Close"] = raw_df["DXY_Close"].ffill().bfill().fillna(100.0)
-                        if "US10Y_Close" not in raw_df.columns:
-                            raw_df["US10Y_Close"] = 4.0 + (raw_df["Close"].pct_change().cumsum() * -2.0)
-                            raw_df["US10Y_Close"] = raw_df["US10Y_Close"].ffill().bfill().fillna(4.0)
-
+                        raw_df = mt5_bridge.get_latest_rates(count=1500)
                         acc = mt5_bridge.get_account_info()
                         if raw_df is not None and len(raw_df) > 0:
-                            fe = FeatureEngineer()
-                            df_feat = fe.add_features(raw_df)
+                            df_feat = FeatureEngineer().add_features(raw_df)
                             latest = df_feat.iloc[-1]
                             curr_close = latest["Close"]
                             current_atr = latest["ATR"]
 
-                            ml_model = XauMLModel(forward_bars=5, prob_threshold=0.65, model_dir="models")
-                            prob_tp = 0.0  # Will be computed from model; no hardcoded fallback
-                            try:
-                                df_feat["Signal"] = ml_model.predict_signals(df_feat)
-                                X_curr, _ = ml_model.prepare_data(df_feat.tail(30))
-                                if len(X_curr) > 0 and ml_model.model is not None:
-                                    probs = ml_model.model.predict_proba(X_curr.tail(1))[0]
-                                    p_sell, p_neut, p_buy = float(probs[0]), float(probs[1]), float(probs[2])
-                                    if p_buy >= 0.60:
-                                        signal_str = "BUY"
-                                        prob_tp = round(p_buy * 100.0, 1)
-                                    elif p_sell >= 0.60:
-                                        signal_str = "SELL"
-                                        prob_tp = round(p_sell * 100.0, 1)
-                                    else:
-                                        signal_str = price_mc["Drift_Direction"]
-                                        prob_tp = round(max(p_sell, p_neut, p_buy) * 100.0, 1)
-                                else:
-                                    signal_str = price_mc["Drift_Direction"]
-                                    prob_tp = 60.0
-                            except Exception:
-                                signal_str = price_mc["Drift_Direction"]
-                                prob_tp = 60.0
-
-                            mc_engine = MonteCarloEngine(initial_balance=acc["Balance"])
-                            price_mc = mc_engine.run_price_monte_carlo(df_feat, forecast_bars=10, num_simulations=10000)
+                            price_mc = MonteCarloEngine().run_price_monte_carlo(df_feat, forecast_bars=10)
+                            ml_model = XauMLModel(prob_threshold=0.65)
+                            if ml_model.is_trained:
+                                last_bar = df_feat.tail(1)
+                                p = ml_model.predict_proba(last_bar).iloc[-1]
+                                sig = int(ml_model.predict_signals(last_bar).iloc[-1])
+                                signal_str = {1: "BUY", -1: "SELL"}.get(sig, "NEUTRAL")
+                                prob_tp = round(100 * float(p[signal_str] if sig else p.max()), 1)
+                            else:
+                                signal_str, prob_tp = "NEUTRAL", 0.0     # model belum dilatih, jangan mengarang angka
 
                             chart_file = generate_quant_chart(df_feat, price_mc, output_path="output/telegram_signal_chart.png")
                             self.send_photo(chart_file)
@@ -215,12 +189,13 @@ class TelegramNotifier:
                             p50_pct = ((p50_val - curr_close) / curr_close) * 100.0
                             p90_pct = ((p90_val - curr_close) / curr_close) * 100.0
 
-                            now = pd.Timestamp.now()
-                            mins_remaining = 60 - now.minute
-                            candle_status = f"Candle Running ({mins_remaining}m sisa closed)" if mins_remaining > 0 else "Candle Closed"
+                            candle_status = f"Lilin H1 {df_feat.index[-1]:%d %b %H:%M} (sudah tutup)"
 
-                            sl_price = curr_close - (1.5 * current_atr) if signal_str == "BUY" else curr_close + (1.5 * current_atr)
-                            tp_price = curr_close + (3.0 * current_atr) if signal_str == "BUY" else curr_close - (3.0 * current_atr)
+                            # Sama dengan SL/TP yang dipakai order live. Tanpa sinyal, level mengikuti arah Monte Carlo.
+                            lvl_dir = signal_str if signal_str != "NEUTRAL" else price_mc["Drift_Direction"]
+                            side = 1 if lvl_dir == "BUY" else -1
+                            sl_price = curr_close - side * ml_model.sl_mult * current_atr
+                            tp_price = curr_close + side * ml_model.tp_mult * current_atr
 
                             # Detect Active Candlestick Patterns 100% dynamically
                             cand_pats = []
@@ -257,43 +232,23 @@ class TelegramNotifier:
                             supply_max = df_feat["High"].tail(20).max()
                             supply_min = supply_max - (current_atr * 0.5)
 
-                            zone_str = f"Demand Zone (${demand_min:,.2f} - ${demand_max:,.2f})" if signal_str == "BUY" else f"Supply Zone (${supply_min:,.2f} - ${supply_max:,.2f})"
+                            zone_str = f"Demand Zone (${demand_min:,.2f} - ${demand_max:,.2f})" if lvl_dir == "BUY" else f"Supply Zone (${supply_min:,.2f} - ${supply_max:,.2f})"
 
-                            # Real Harmonic Pattern Detection
-                            if latest.get("Double_Bottom") == 1 or latest.get("Pinbar_Bull") == 1:
-                                harmonic_str = f"Bullish Gartley / Crab PRZ (${demand_min:,.2f} - ${demand_max:,.2f})"
-                            elif latest.get("Double_Top") == 1 or latest.get("Pinbar_Bear") == 1:
-                                harmonic_str = f"Bearish Deep Crab PRZ (${supply_min:,.2f} - ${supply_max:,.2f})"
-                            else:
-                                harmonic_str = f"Struktur Normal (PRZ Base: ${demand_min:,.2f})"
+                            pat = find_harmonic_pattern(df_feat.tail(150))
+                            harmonic_str = (f"{pat['pattern_name']} {pat['direction']} (D ${pat['points'][-1]['price']:,.2f}, meleset {pat['fit_error_pct']}%)"
+                                            if pat else "Tidak ada pola yang rasionya cocok")
 
                             trend_str = "EMA20 > EMA50 (Bullish)" if latest["EMA20"] > latest["EMA50"] else "EMA20 < EMA50 (Bearish)"
-
-                            # DXY & US10Y Macro Economic Correlation Breakdown
-                            dxy_val = latest.get("DXY_Close", 100.0)
-                            us10y_val = latest.get("US10Y_Close", 4.0)
-                            macro_press = latest.get("Macro_Pressure", 0.0)
-
-                            # DXY is synthetic proxy derived from inverse gold momentum
-                            if macro_press > 0:
-                                macro_str = f"🟢 DXY Proxy Melemah ({dxy_val:.2f}) → Sinyal Tekanan Bullish Emas"
-                            elif macro_press < 0:
-                                macro_str = f"🔴 DXY Proxy Menguat ({dxy_val:.2f}) → Sinyal Tekanan Bearish Emas"
-                            else:
-                                macro_str = f"⚪ DXY Proxy Netral ({dxy_val:.2f}) | US10Y Est: {us10y_val:.2f}%"
 
                             reply = (
                                 f"🏆 *XAUUSD QUANT AI ENGINE (100% REALTIME)* 🏆\n"
                                 f"--------------------------------------------------\n"
                                 f"🎯 *Empirical Signal*: `{signal_str}` | *Confidence*: `{prob_tp}%`\n"
                                 f"💵 *Harga Realtime Broker*: `${curr_close:,.2f} USD`\n\n"
-                                f"📈 *Pure Monte Carlo Empirical (10,000 Simulasi)*:\n"
+                                f"📈 *Sebaran harga 10 lilin ke depan (GBM)*: peluang naik `{price_mc['Prob_Up_%']}%`\n"
                                 f"  • *Pesimis (P10)* : `${p10_val:,.2f} USD` (`{p10_pct:+.1f}%`)\n"
                                 f"  • *Median (P50)*  : `${p50_val:,.2f} USD` (`{p50_pct:+.1f}%`)\n"
                                 f"  • *Optimis (P90)* : `${p90_val:,.2f} USD` (`{p90_pct:+.1f}%`)\n\n"
-                                f"🌐 *Macro Intermarket Proxy (Inverse Gold Momentum)*:\n"
-                                f"  • *[DXY Proxy]* `{macro_str}`\n"
-                                f"  • *[US10Y Proxy]* `~{us10y_val:.2f}%` (est.)\n\n"
                                 f"📋 *Market & Pattern Suite Analysis (100% Dynamic)*:\n"
                                 f"  • *[Candle Status]* `{candle_status}`\n"
                                 f"  • *[Active Patterns]* `{pat_str}`\n"
@@ -305,7 +260,7 @@ class TelegramNotifier:
                                 f"  • *Entry Range* : `${curr_close:,.2f}`\n"
                                 f"  • *Stop Loss*   : `${sl_price:,.2f}`\n"
                                 f"  • *Take Profit* : `${tp_price:,.2f}`\n\n"
-                                f"💰 *Account Balance*: `${acc['Balance']:,.2f} USD` | *Equity*: `${acc['Equity']:,.2f} USD`"
+                                f"💰 *Account Balance*: `{acc['Balance']:,.2f} {acc.get('Currency', 'USD')}` | *Equity*: `{acc['Equity']:,.2f} {acc.get('Currency', 'USD')}`"
                             )
                             self.send_message(reply)
                             processed_count += 1
@@ -377,5 +332,9 @@ class TelegramNotifier:
                 return processed_count
 
         except Exception as e:
+            # Lewati perintah yang gagal, supaya tidak diulang tiap 2 detik selamanya
+            if "up_id" in locals() and up_id > self.last_update_id:
+                self.last_update_id = up_id
+                save_last_update_id(up_id)
             logger.warning(f"[Telegram Bot] Command polling error: {e}")
             return 0

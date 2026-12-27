@@ -26,7 +26,7 @@ class QuantReporter:
         for key, val in backtest_metrics.items():
             print(f"  {key:<25}: {val}")
 
-        print("\n--- MONTE CARLO STRESS TEST METRICS (10,000 SIMULATIONS) ---")
+        print("\n--- MONTE CARLO STRESS TEST METRICS (BOOTSTRAP TRADE) ---")
         if mc_metrics:
             for key, val in mc_metrics.items():
                 print(f"  {key:<25}: {val}")
@@ -95,7 +95,7 @@ class QuantReporter:
             f"SUMMARY RISK ASSESSMENT\n"
             f"----------------------------------------\n"
             f"Simulations Run       : {metrics['Simulations_Run']:,}\n"
-            f"Risk of Ruin (<30% DD): {metrics['Risk_of_Ruin_%']}%\n"
+            f"Risk of Ruin (-30%)   : {metrics['Risk_of_Ruin_%']}%\n"
             f"95% Value at Risk     : {metrics['VaR_95_%']}%\n"
             f"Median Final Equity   : ${metrics['Median_Final_Balance']:,.2f}\n"
             f"Worst 5% Drawdown     : {metrics['Max_Drawdown_P95_%']}%\n"

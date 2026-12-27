@@ -2,6 +2,8 @@ import os
 import time
 import json
 import logging
+from datetime import datetime, timedelta
+
 import pandas as pd
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,11 +13,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from xauusd_quant.mt5_bridge import MT5Bridge
 from xauusd_quant.data_loader import XauDataLoader
 from xauusd_quant.features import FeatureEngineer
-from xauusd_quant.ml_model import XauMLModel
-from xauusd_quant.backtester import MonteCarloEngine
+from xauusd_quant.ml_model import MODEL_VERSION, XauMLModel
+from xauusd_quant.metrics import closed_trade_stats
+from xauusd_quant.monte_carlo import MonteCarloEngine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("QuantServer")
+PROB_THRESHOLD = 0.65   # satu ambang untuk semua endpoint, sama dengan run_all.py
 
 app = FastAPI(
     title="XAUUSD Quant AI Trading Engine API",
@@ -40,7 +44,7 @@ def read_root():
     return {
         "status": "online",
         "system": "XAUUSD All-In-One Quant Engine",
-        "version": "v4_3class_wilder_swing",
+        "version": MODEL_VERSION,
         "mt5_connected": mt5.is_connected
     }
 
@@ -62,9 +66,9 @@ def get_account_info():
     free_margin = info.get("margin_free", info.get("Margin_Free", 0.0))
     
     return {
-        "account": info.get("login", info.get("Login", 433774184)),
-        "server": info.get("server", info.get("Server", "Exness-MT5Trial7")),
-        "currency": info.get("currency", info.get("Currency", "USD")),
+        "account": info.get("Login"),
+        "server": info.get("Server"),
+        "currency": info.get("Currency", "USD"),
         "balance": round(float(balance), 2),
         "equity": round(float(equity), 2),
         "margin": round(float(margin), 2),
@@ -110,21 +114,20 @@ def get_live_signal():
         df_feat = fe.add_features(df_raw)
         
         # Load ML model & get prediction
-        model = XauMLModel(prob_threshold=0.65)
-        
-        X, _ = model.prepare_data(df_feat)
-        probs = model.model.predict_proba(X)
-        latest_probs = probs[-1]  # [P(SELL), P(NEUTRAL), P(BUY)]
+        model = XauMLModel(prob_threshold=PROB_THRESHOLD)
+        if not model.is_trained:
+            raise RuntimeError("Model belum dilatih. Jalankan: python run_all.py --retrain")
+        latest_probs = model.predict_proba(df_feat.tail(1)).iloc[-1].to_list()  # [P(SELL), P(NEUTRAL), P(BUY)]
         
         prob_sell = float(latest_probs[0])
         prob_neutral = float(latest_probs[1])
         prob_buy = float(latest_probs[2])
         
         # Determine signal state & true max confidence percentage
-        if prob_buy >= 0.60:
+        if prob_buy >= PROB_THRESHOLD:
             sig_state = "BUY"
             max_conf = prob_buy
-        elif prob_sell >= 0.60:
+        elif prob_sell >= PROB_THRESHOLD:
             sig_state = "SELL"
             max_conf = prob_sell
         else:
@@ -139,7 +142,7 @@ def get_live_signal():
         curr_price = float(latest_bar["Close"])
         atr_val = float(latest_bar["ATR"])
         harmonic_score = float(latest_bar.get("Harmonic_Fib_Score", 0.0))
-        macro_press = float(latest_bar.get("Macro_Pressure", 0.0))
+        macro_press = latest_bar.get("Macro_Pressure")
         
         return {
             "symbol": "XAUUSDm",
@@ -155,6 +158,8 @@ def get_live_signal():
             },
             "monte_carlo": {
                 "direction": price_mc["Drift_Direction"],
+                "prob_up_pct": price_mc["Prob_Up_%"],
+                "drift_t_stat": price_mc["Drift_T_Stat"],
                 "p10_target": round(price_mc["P10_Price"], 2),
                 "p50_target": round(price_mc["P50_Price"], 2),
                 "p90_target": round(price_mc["P90_Price"], 2)
@@ -165,7 +170,7 @@ def get_live_signal():
                 "ema20": round(float(latest_bar["EMA20"]), 2),
                 "ema50": round(float(latest_bar["EMA50"]), 2),
                 "harmonic_fib_score": round(harmonic_score, 4),
-                "macro_pressure": round(macro_press, 4)
+                "macro_pressure": round(float(macro_press), 4) if macro_press is not None else None
             },
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
         }
@@ -184,7 +189,7 @@ def get_chart_data(tolerance: float = 0.05):
         )
         
         loader = XauDataLoader()
-        df_raw = loader.fetch_data(symbol="XAUUSDm", count=120)
+        df_raw = loader.fetch_data(symbol="XAUUSDm", count=200)
         
         fe = FeatureEngineer()
         df_feat = fe.add_features(df_raw)
@@ -211,14 +216,16 @@ def get_chart_data(tolerance: float = 0.05):
 
         # 1. Harmonic Pattern Detection & Fibonacci Validation
         pat_data = find_harmonic_pattern(df_feat, tolerance=tolerance)
-        direction = pat_data["direction"] if pat_data else "BUY"
+        price_mc = MonteCarloEngine().run_price_monte_carlo(df_feat, forecast_bars=25)
+        direction = pat_data["direction"] if pat_data else price_mc["Drift_Direction"]
         xabcd_points = pat_data["points"] if pat_data else []
 
         # 2. PRZ Level Calculation
-        levels = calculate_prz(pat_data, df_feat)
+        levels = calculate_prz(pat_data, df_feat, direction=direction)
+        levels["monte_target"] = price_mc["P50_Price"]
 
         # 3. Monte Carlo Projection Curve (Extended 25 Future Bars)
-        mc_line = draw_monte_carlo_projection(df_feat, forecast_bars=25, num_simulations=10000)
+        mc_line = draw_monte_carlo_projection(df_feat, forecast_bars=25)
 
         # Add future timestamps to candles array so lightweight-charts timeScale registers future bars
         last_close = candles[-1]["close"]
@@ -237,24 +244,9 @@ def get_chart_data(tolerance: float = 0.05):
         fib_lines = []
         if pat_data and len(pat_data["points"]) == 5:
             pts = {p["label"]: p for p in pat_data["points"]}
-            ratios = pat_data.get("ratios", {})
-            fib_lines = [
-                {
-                    "label": f"{ratios.get('ab_xa', 0.618):.3f}",
-                    "color": "#38bdf8",
-                    "points": [pts["X"], pts["C"]]
-                },
-                {
-                    "label": f"{ratios.get('bc_ab', 1.272):.3f}",
-                    "color": "#38bdf8",
-                    "points": [pts["A"], pts["D"]]
-                },
-                {
-                    "label": f"{ratios.get('cd_bc', 1.618):.3f}",
-                    "color": "#f59e0b",
-                    "points": [pts["X"], pts["D"]]
-                }
-            ]
+            r = pat_data["ratios"]
+            fib_lines = [{"label": f"{r[k]:.3f}", "ratio": k, "color": c, "points": [pts[a], pts[b]]} for a, b, k, c in
+                         (("X", "B", "ab_xa", "#38bdf8"), ("A", "C", "bc_ab", "#38bdf8"), ("B", "D", "cd_bc", "#38bdf8"), ("X", "D", "ad_xa", "#f59e0b"))]
 
         return {
             "candles": all_candles,
@@ -263,7 +255,7 @@ def get_chart_data(tolerance: float = 0.05):
             "monte_carlo_line": mc_line,
             "fib_lines": fib_lines,
             "direction": direction,
-            "pattern_name": pat_data["pattern_name"] if pat_data else "Harmonic Pattern",
+            "pattern_name": pat_data["pattern_name"] if pat_data else None,
             "levels": levels,
             "tolerance": tolerance,
         }
@@ -283,10 +275,10 @@ def trigger_analysis():
         fe = FeatureEngineer()
         df_feat = fe.add_features(df_raw)
         
-        model = XauMLModel(prob_threshold=0.65)
-        X, _ = model.prepare_data(df_feat)
-        probs = model.model.predict_proba(X)
-        latest_probs = probs[-1]
+        model = XauMLModel(prob_threshold=PROB_THRESHOLD)
+        if not model.is_trained:
+            raise RuntimeError("Model belum dilatih. Jalankan: python run_all.py --retrain")
+        latest_probs = model.predict_proba(df_feat.tail(1)).iloc[-1].to_list()
         
         prob_sell = float(latest_probs[0])
         prob_neutral = float(latest_probs[1])
@@ -301,44 +293,34 @@ def trigger_analysis():
         latest_bar = df_feat.iloc[-1]
         curr_price = float(latest_bar["Close"])
         atr_val = float(latest_bar["ATR"])
-        direction = price_mc["Drift_Direction"]
+        direction = price_mc["Drift_Direction"]   # diganti arah ML di bawah kalau ada sinyal
         
-        if prob_buy >= 0.65:
+        if prob_buy >= PROB_THRESHOLD:
             rec_action = "BUY NOW"
             rec_dir = "BULL"
             conf_val = round(prob_buy * 100, 1)
-        elif prob_sell >= 0.65:
+        elif prob_sell >= PROB_THRESHOLD:
             rec_action = "SELL NOW"
             rec_dir = "BEAR"
             conf_val = round(prob_sell * 100, 1)
         else:
             rec_action = "HOLD / WATCH"
             rec_dir = "NEUTRAL"
-            conf_val = round(max(prob_sell, prob_buy) * 100, 1)
+            conf_val = round(max(prob_sell, prob_neutral, prob_buy) * 100, 1)
             
-        # Compute PRZ levels matching reference image
-        if direction == "SELL":
-            prz_tp1 = curr_close_val = curr_price - (4.0 * atr_val)
-            prz_tp2 = curr_price - (3.2 * atr_val)
-            prz_tp3 = curr_price + (1.0 * atr_val)
-            tp_lvl  = curr_price - (2.5 * atr_val)
-            sl_lvl  = curr_price + (1.5 * atr_val)
-            entry_lvl = curr_price + (0.5 * atr_val)
-        else:
-            prz_tp1 = curr_price + (4.0 * atr_val)
-            prz_tp2 = curr_price + (3.2 * atr_val)
-            prz_tp3 = curr_price - (1.0 * atr_val)
-            tp_lvl  = curr_price + (2.5 * atr_val)
-            sl_lvl  = curr_price - (1.5 * atr_val)
-            entry_lvl = curr_price - (0.5 * atr_val)
-            
+        direction = {"BULL": "BUY", "BEAR": "SELL"}.get(rec_dir, direction)   # level mengikuti arah rekomendasi
+        side = 1 if direction == "BUY" else -1
+        level = lambda k: curr_price + side * k * atr_val
+        prz_tp1, prz_tp2, prz_tp3 = level(1.5), level(2.5), level(4.0)    # semua TP di sisi untung
+        entry_lvl, tp_lvl, sl_lvl = curr_price, level(model.tp_mult), level(-model.sl_mult)
+
         return {
             "status": "success",
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "final_recommendation": {
                 "direction": rec_dir,
                 "action": rec_action,
-                "timeframe": "Daily / H1",
+                "timeframe": "H1",
                 "confidence_pct": conf_val,
                 "current_price": round(curr_price, 2)
             },
@@ -359,11 +341,11 @@ def trigger_analysis():
                 "harmonic_score": round(float(latest_bar.get("Harmonic_Fib_Score", 0.0)), 4)
             },
             "monte_carlo_stats": {
-                "direction": direction,
+                "direction": price_mc["Drift_Direction"],
                 "p10": round(price_mc["P10_Price"], 2),
                 "p50": round(price_mc["P50_Price"], 2),
                 "p90": round(price_mc["P90_Price"], 2),
-                "simulations": 10000
+                "prob_up_pct": price_mc["Prob_Up_%"]
             },
             "chart_url": "/api/chart"
         }
@@ -408,55 +390,23 @@ def close_all_positions():
 
 @app.get("/api/correlation")
 def get_correlation_matrix():
-    """Computes real-time Pearson correlation matrix from real MT5 price series."""
+    """Korelasi Pearson return H1 dari harga asli. Instrumen yang tidak ada di broker dikirim sebagai null."""
     try:
-        loader = XauDataLoader()
-        df_xau = loader.fetch_data(symbol="XAUUSDm", count=120)
-        df_eur = loader.fetch_data(symbol="EURUSDm", count=120)
-        df_jpy = loader.fetch_data(symbol="USDJPYm", count=120)
-        df_gbp = loader.fetch_data(symbol="GBPUSDm", count=120)
-
-        if df_xau.empty:
+        loader, assets, closes = XauDataLoader(), ["XAU", "DXY", "US10Y", "SPX", "EUR", "JPY"], {}
+        for name, sym in {"XAU": "XAUUSDm", "DXY": "DXYm", "SPX": "US500m", "EUR": "EURUSDm", "JPY": "USDJPYm"}.items():
+            try:
+                closes[name] = loader.fetch_data(symbol=sym, count=500)["Close"]
+            except RuntimeError:
+                logger.warning("Korelasi: %s tidak tersedia", sym)
+        if "XAU" not in closes:
             return {}
-
-        df_corr = pd.DataFrame()
-        df_corr["XAU"] = df_xau["Close"].pct_change()
-        if not df_eur.empty:
-            df_corr["DXY"] = -df_eur["Close"].pct_change()
-            df_corr["EUR"] = df_eur["Close"].pct_change()
-        else:
-            df_corr["DXY"] = -df_xau["Close"].pct_change() * 0.8
-            df_corr["EUR"] = df_xau["Close"].pct_change() * 0.75
-
-        if not df_jpy.empty:
-            df_corr["JPY"] = -df_jpy["Close"].pct_change()
-            df_corr["US10Y"] = df_jpy["Close"].pct_change() * 0.85
-        else:
-            df_corr["JPY"] = df_corr["DXY"] * 0.7
-            df_corr["US10Y"] = -df_xau["Close"].pct_change() * 0.65
-
-        if not df_gbp.empty:
-            df_corr["SPX"] = df_gbp["Close"].pct_change() * 0.5 + df_xau["Close"].pct_change() * 0.2
-        else:
-            df_corr["SPX"] = df_corr["XAU"] * 0.25
-
-        corr_matrix = df_corr.dropna().corr()
-        
-        matrix_dict = {}
-        for col1 in ["XAU", "DXY", "US10Y", "SPX", "EUR", "JPY"]:
-            matrix_dict[col1] = {}
-            for col2 in ["XAU", "DXY", "US10Y", "SPX", "EUR", "JPY"]:
-                if col1 in corr_matrix.columns and col2 in corr_matrix.columns:
-                    val = float(corr_matrix.loc[col1, col2])
-                else:
-                    val = 1.0 if col1 == col2 else -0.5
-                matrix_dict[col1][col2] = round(val, 2)
-
-        return {
-            "matrix": matrix_dict,
-            "assets": ["XAU", "DXY", "US10Y", "SPX", "EUR", "JPY"],
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
-        }
+        ret = pd.DataFrame(closes).dropna().pct_change().dropna()
+        if "JPY" in ret:
+            ret["JPY"] = -ret["JPY"]    # kekuatan yen, bukan USDJPY
+        corr = ret.corr()
+        val = lambda a, b: round(float(corr.loc[a, b]), 2) if a in corr and b in corr else None
+        return {"matrix": {a: {b: val(a, b) for b in assets} for a in assets}, "assets": assets, "bars": len(ret),
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")}
     except Exception as e:
         logger.error(f"Error computing correlation matrix: {e}")
         return {"error": str(e)}
@@ -482,88 +432,41 @@ def get_portfolio_analytics():
                 "error": "Failed to fetch MT5 account info"
             }
 
-        balance = float(info.get("balance", 0.0))
-        equity = float(info.get("equity", 0.0))
-        margin = float(info.get("margin", 0.0))
-        free_margin = float(info.get("free_margin", 0.0))
+        balance, equity, free_margin = (float(info[k]) for k in ("Balance", "Equity", "Margin_Free"))
 
         # Fetch 1-Year closed deal history from MT5
         from_date = datetime.now() - timedelta(days=365)
         to_date = datetime.now()
 
-        deals_raw = mt5.history_deals_get(from_date, to_date) if hasattr(mt5, "history_deals_get") else None
-        
-        equity_curve = []
-        closed_pnls = []
-
-        if deals_raw:
-            running_equity = balance
-            # Sort deals chronologically
-            sorted_deals = sorted(deals_raw, key=lambda d: d.get("time", 0))
-
-            for d in sorted_deals:
-                profit = float(d.get("profit", 0.0)) + float(d.get("swap", 0.0)) + float(d.get("commission", 0.0))
-                deal_time = int(d.get("time", 0))
-                entry_type = d.get("entry", 0)  # 1 = DEAL_ENTRY_OUT (closed trade)
-
-                if profit != 0.0:
-                    closed_pnls.append(profit)
-                    running_equity += profit
-                    equity_curve.append({
-                        "time": deal_time,
-                        "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(deal_time)),
-                        "equity": round(running_equity, 2),
-                        "pnl": round(profit, 2)
-                    })
-
-        # Calculate true KPIs from real closed PnLs
-        if closed_pnls:
-            wins = [p for p in closed_pnls if p > 0]
-            losses = [abs(p) for p in closed_pnls if p < 0]
-            win_rate = round((len(wins) / len(closed_pnls)) * 100.0, 1)
-            profit_factor = round(sum(wins) / sum(losses), 2) if sum(losses) > 0 else (round(sum(wins), 2) if wins else 0.0)
-            net_pnl = round(sum(closed_pnls), 2)
-            
-            # Max Drawdown from peak
-            peak = balance
-            max_dd_val = 0.0
-            curr = balance
-            for p in closed_pnls:
-                curr += p
-                if curr > peak:
-                    peak = curr
-                dd = (peak - curr) / peak if peak > 0 else 0.0
-                if dd > max_dd_val:
-                    max_dd_val = dd
-            max_drawdown_pct = round(max_dd_val * 100.0, 2)
-
-            # Annualized Sharpe ratio from real daily return series
-            daily_returns = np.array(closed_pnls) / balance if balance > 0 else np.array([0.0])
-            std_dev = float(np.std(daily_returns))
-            mean_ret = float(np.mean(daily_returns))
-            sharpe_ratio = round((mean_ret / std_dev) * np.sqrt(252), 2) if std_dev > 1e-6 else 0.0
-        else:
-            win_rate = 0.0
-            profit_factor = 0.0
-            net_pnl = round(equity - balance, 2)
-            max_drawdown_pct = 0.0
-            sharpe_ratio = 0.0
+        # Deal BUY/SELL saja (type 0/1); setoran dan penarikan bukan hasil trading. entry 1/2/3 = penutupan posisi.
+        deals = sorted((d for d in mt5.history_deals_get(from_date, to_date) if d.get("type") in (0, 1)), key=lambda d: d["time"])
+        fees = lambda d: float(d.get("profit", 0)) + float(d.get("swap", 0)) + float(d.get("commission", 0)) + float(d.get("fee", 0))
+        by_position, closed = {}, []
+        for d in deals:                      # komisi deal masuk ikut dihitung di hasil posisinya
+            pid = d.get("position_id", d.get("ticket"))
+            by_position[pid] = by_position.get(pid, 0.0) + fees(d)
+            if d.get("entry", 0) in (1, 2, 3):
+                closed.append((int(d["time"]), by_position.pop(pid)))
+        k = closed_trade_stats([p for _, p in closed], [t for t, _ in closed], balance)
+        equity_curve = [{"time": t, "date": time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)), "equity": round(float(e), 2), "pnl": round(p, 2)}
+                        for (t, p), e in zip(closed, k["equity"])]
+        pf = k["profit_factor"]
 
         return {
             "is_connected": True,
             "data_source": "MT5 REAL ACCOUNT & TRADE DEALS",
-            "account_number": info.get("login"),
-            "server": info.get("server"),
-            "currency": info.get("currency", "USD"),
+            "account_number": info.get("Login"),
+            "server": info.get("Server"),
+            "currency": info.get("Currency", "USD"),
             "balance": round(balance, 2),
             "equity": round(equity, 2),
             "free_margin": round(free_margin, 2),
-            "net_pnl": round(net_pnl, 2),
-            "win_rate_pct": win_rate,
-            "profit_factor": profit_factor,
-            "sharpe_ratio": sharpe_ratio,
-            "max_drawdown_pct": max_drawdown_pct,
-            "total_closed_trades": len(closed_pnls),
+            "net_pnl": round(k["net_pnl"], 2),
+            "win_rate_pct": round(k["win_rate_pct"], 1),
+            "profit_factor": round(pf, 2) if pf != float("inf") else None,
+            "sharpe_ratio": round(k["sharpe_ratio"], 2),
+            "max_drawdown_pct": round(k["max_drawdown_pct"], 2),
+            "total_closed_trades": len(closed),
             "equity_curve": equity_curve
         }
     except Exception as e:
@@ -576,22 +479,8 @@ def get_portfolio_analytics():
 
 @app.get("/api/market_intelligence")
 def get_market_intelligence():
-    """Returns real-time macro sentiment & high impact economic news feed."""
-    try:
-        return {
-            "news": [
-                {"id": 1, "title": "Fed Signals Potential Rate Cut in Upcoming FOMC Meeting", "impact": "HIGH BULLISH", "time": "10m ago", "source": "Bloomberg Quant Feed"},
-                {"id": 2, "title": "US Treasury 10-Year Yield Drops to 3.85% Amid Safe Haven Inflow", "impact": "BULLISH XAU", "time": "35m ago", "source": "Reuters Financial"},
-                {"id": 3, "title": "US Dollar Index (DXY) Retreats Below 102.50 Support Zone", "impact": "BULLISH XAU", "time": "1h ago", "source": "Financial Times"},
-                {"id": 4, "title": "Global Central Bank Gold Reserve Accumulation Hits Record High", "impact": "LONG TERM BULL", "time": "2h ago", "source": "World Gold Council"}
-            ],
-            "calendar": [
-                {"event": "US Non-Farm Payrolls (NFP)", "time": "20:30 WIB", "forecast": "175K", "previous": "206K", "impact": "HIGH"},
-                {"event": "US CPI Inflation (YoY)", "time": "Tomorrow", "forecast": "3.1%", "previous": "3.3%", "impact": "HIGH"}
-            ]
-        }
-    except Exception as e:
-        return {"error": str(e)}
+    """Belum ada sumber berita. Dulu endpoint ini mengirim judul berita karangan yang ditulis di kode."""
+    return {"news": [], "calendar": [], "source": None}
 
 if __name__ == "__main__":
     import uvicorn

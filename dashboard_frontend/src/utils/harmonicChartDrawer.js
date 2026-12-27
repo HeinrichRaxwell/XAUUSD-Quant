@@ -4,28 +4,7 @@
  * Zero pixel math. Zero decorative lines. 100% mathematical precision.
  */
 
-// 1. validateFibRatios(): Checks if ratio matches target range within configurable tolerance (3-5%)
-export function validateFibRatios(patternName, ratios, tolerance = 0.05) {
-  const specs = {
-    Gartley:   { ab_xa: [0.618, 0.618], bc_ab: [0.382, 0.886], cd_bc: [1.272, 1.618], ad_xa: [0.786, 0.786] },
-    Bat:       { ab_xa: [0.382, 0.500], bc_ab: [0.382, 0.886], cd_bc: [1.618, 2.618], ad_xa: [0.886, 0.886] },
-    Butterfly: { ab_xa: [0.786, 0.786], bc_ab: [0.382, 0.886], cd_bc: [1.618, 2.618], ad_xa: [1.272, 1.618] },
-    Crab:      { ab_xa: [0.382, 0.618], bc_ab: [0.382, 0.886], cd_bc: [2.618, 3.618], ad_xa: [1.618, 1.618] },
-    "Deep Crab": { ab_xa: [0.886, 0.886], bc_ab: [0.382, 0.886], cd_bc: [2.000, 3.618], ad_xa: [1.618, 1.618] },
-  };
-
-  const spec = specs[patternName] || specs["Deep Crab"];
-  for (const k in spec) {
-    const val = ratios[k];
-    if (val === undefined) continue;
-    const minT = spec[k][0] * (1.0 - tolerance);
-    const maxT = spec[k][1] * (1.0 + tolerance);
-    if (val < minT || val > maxT) return false;
-  }
-  return true;
-}
-
-// 2. drawPattern(): Renders X-A-B-C-D pattern and diagonal Fibonacci lines natively
+// 1. drawPattern(): Renders X-A-B-C-D pattern and diagonal Fibonacci lines natively
 export function drawPattern(chart, xabcdPoints, fibLines, LineStyle) {
   if (!chart || !xabcdPoints || xabcdPoints.length !== 5) return [];
 
@@ -82,7 +61,7 @@ export function drawPattern(chart, xabcdPoints, fibLines, LineStyle) {
   return createdSeries;
 }
 
-// 3. drawMonteCarloProjection(): Renders Monte Carlo P50 median curve into future bars
+// 2. drawMonteCarloProjection(): Renders Monte Carlo P50 median curve into future bars
 export function drawMonteCarloProjection(chart, monteCarloLine, LineStyle) {
   if (!chart || !monteCarloLine || monteCarloLine.length < 2) return null;
 

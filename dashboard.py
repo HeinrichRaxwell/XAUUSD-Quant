@@ -11,7 +11,7 @@ def run_streamlit_dashboard():
 
         output_dir = "output"
         summary_file = os.path.join(output_dir, "account_summary.json")
-        history_file = os.path.join(output_dir, "trading_history.csv")
+        history_file = os.path.join(output_dir, "trade_events.csv")
         chart_file = os.path.join(output_dir, "monte_carlo_xauusd.png")
 
         # Top Metric Cards
@@ -23,9 +23,9 @@ def run_streamlit_dashboard():
             col2.metric("Equity", f"${data.get('Equity', 0):,.2f}")
             col3.metric("Active Bot Trades", data.get("Bot_Positions_Active", 0))
         else:
-            col1.metric("Account Balance", "$81.21")
-            col2.metric("Equity", "$77.36")
-            col3.metric("Active Bot Trades", 1)
+            col1.metric("Account Balance", "--")
+            col2.metric("Equity", "--")
+            col3.metric("Active Bot Trades", "--")
 
         st.divider()
 

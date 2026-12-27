@@ -23,22 +23,17 @@ export default function AnalysisModal({ isOpen, onClose, signalData }) {
     }
   };
 
+  // Sebelum analisis dijalankan, yang belum ada datanya tampil "--" (dulu diisi harga karangan sekitar $4.085)
+  const usd = (v) => (typeof v === 'number' ? `$${v.toFixed(2)}` : '--');
   const rec = analysisResult?.final_recommendation || {
-    direction: signalData?.ml_signal === 'SELL' ? 'BEAR' : (signalData?.ml_signal === 'BUY' ? 'BULL' : 'NEUTRAL'),
-    action: signalData?.ml_signal || 'SELL',
-    timeframe: 'Daily / H1',
-    confidence_pct: signalData?.confidence_pct || 68.0,
-    current_price: signalData?.current_price || 4085.00
+    direction: { SELL: 'BEAR', BUY: 'BULL' }[signalData?.ml_signal] || 'NEUTRAL',
+    action: signalData?.ml_signal || '--',
+    timeframe: 'H1',
+    confidence_pct: signalData?.confidence_pct ?? '--',
+    current_price: signalData?.current_price
   };
-
-  const levels = analysisResult?.levels || {
-    prz_tp1: rec.current_price - 18.0,
-    prz_tp2: rec.current_price - 14.4,
-    prz_tp3: rec.current_price + 4.5,
-    monte_target: signalData?.monte_carlo?.p50_target || 4082.50,
-    tp: rec.current_price - 11.25,
-    entry: rec.current_price + 2.25,
-    sl: rec.current_price + 6.75
+  const mc = analysisResult?.monte_carlo_stats || {
+    p10: signalData?.monte_carlo?.p10_target, p50: signalData?.monte_carlo?.p50_target, p90: signalData?.monte_carlo?.p90_target
   };
 
   const isSell = rec.action.includes('SELL') || rec.direction === 'BEAR';
@@ -194,7 +189,7 @@ export default function AnalysisModal({ isOpen, onClose, signalData }) {
             </div>
 
             <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-              Wilder RSI + ADX Trend strength &bull; Harmonic Fib Score: {signalData?.technical_indicators?.harmonic_fib_score ?? 0.892}
+              Wilder RSI + ADX Trend strength &bull; Harmonic Fib Score: {signalData?.technical_indicators?.harmonic_fib_score ?? '--'}
             </p>
           </div>
 
@@ -203,22 +198,22 @@ export default function AnalysisModal({ isOpen, onClose, signalData }) {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h4 style={{ fontSize: '0.95rem', fontWeight: 700 }}>Monte Carlo 10,000 Sims</h4>
               <span style={{ color: '#fbbf24', fontWeight: 700, fontSize: '0.9rem' }}>
-                P50 Target: ${levels.monte_target.toFixed(2)}
+                P50 Target: {usd(mc.p50)}
               </span>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px', fontSize: '0.75rem', textAlign: 'center', marginTop: '8px' }}>
               <div style={{ background: 'rgba(30,41,59,0.6)', padding: '6px', borderRadius: '6px' }}>
                 <span style={{ color: 'var(--text-muted)' }}>P10</span><br />
-                <strong style={{ color: 'var(--color-sell)' }}>${(signalData?.monte_carlo?.p10_target ?? levels.monte_target - 12).toFixed(2)}</strong>
+                <strong style={{ color: 'var(--color-sell)' }}>{usd(mc.p10)}</strong>
               </div>
               <div style={{ background: 'rgba(245,158,11,0.15)', padding: '6px', borderRadius: '6px' }}>
                 <span style={{ color: '#fbbf24' }}>P50</span><br />
-                <strong style={{ color: '#fbbf24' }}>${levels.monte_target.toFixed(2)}</strong>
+                <strong style={{ color: '#fbbf24' }}>{usd(mc.p50)}</strong>
               </div>
               <div style={{ background: 'rgba(30,41,59,0.6)', padding: '6px', borderRadius: '6px' }}>
                 <span style={{ color: 'var(--text-muted)' }}>P90</span><br />
-                <strong style={{ color: 'var(--color-buy)' }}>${(signalData?.monte_carlo?.p90_target ?? levels.monte_target + 12).toFixed(2)}</strong>
+                <strong style={{ color: 'var(--color-buy)' }}>{usd(mc.p90)}</strong>
               </div>
             </div>
           </div>

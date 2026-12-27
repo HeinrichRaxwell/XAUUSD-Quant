@@ -13,17 +13,12 @@ export default function CorrelationMatrix() {
       .catch(err => console.error('Error fetching live correlation:', err));
   }, []);
 
-  const matrixData = [
-    { asset: 'XAU', usd: liveCorr?.XAU?.DXY ?? -0.82, eur: liveCorr?.XAU?.EUR ?? 0.45, jpy: liveCorr?.XAU?.JPY ?? 0.91 },
-    { asset: 'SILV', usd: liveCorr?.XAU?.DXY ? roundNum(liveCorr.XAU.DXY * 1.05) : -0.88, eur: liveCorr?.XAU?.EUR ? roundNum(liveCorr.XAU.EUR * 0.8) : 0.32, jpy: liveCorr?.XAU?.JPY ? roundNum(liveCorr.XAU.JPY * 0.85) : 0.76 },
-    { asset: 'OIL', usd: liveCorr?.XAU?.SPX ?? -0.42, eur: liveCorr?.XAU?.US10Y ?? 0.12, jpy: liveCorr?.XAU?.JPY ? roundNum(liveCorr.XAU.JPY * 0.4) : 0.22 },
-  ];
-
-  function roundNum(n) {
-    return Math.max(-1, Math.min(1, Math.round(n * 100) / 100));
-  }
+  // Hanya korelasi yang benar-benar dihitung backend. null = belum ada datanya.
+  const row = (asset, key) => ({ asset, usd: liveCorr?.[key]?.DXY ?? null, eur: liveCorr?.[key]?.EUR ?? null, jpy: liveCorr?.[key]?.JPY ?? null });
+  const matrixData = [row('XAU', 'XAU'), row('US500', 'SPX')];
 
   const getPillStyle = (val) => {
+    if (val === null) return { bg: 'transparent', text: '#86948a', border: 'rgba(134, 148, 138, 0.3)' };
     if (val <= -0.5) return { bg: 'rgba(239, 68, 68, 0.15)', text: '#f87171', border: 'rgba(239, 68, 68, 0.3)' };
     if (val >= 0.5) return { bg: 'rgba(78, 222, 163, 0.15)', text: '#4edea3', border: 'rgba(78, 222, 163, 0.3)' };
     return { bg: 'rgba(255, 202, 69, 0.15)', text: '#ffca45', border: 'rgba(255, 202, 69, 0.3)' };
@@ -79,7 +74,7 @@ export default function CorrelationMatrix() {
                           textAlign: 'center',
                         }}
                       >
-                        {val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                        {val === null ? '--' : val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
                       </span>
                     </td>
                   );

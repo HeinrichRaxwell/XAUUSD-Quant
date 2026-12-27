@@ -6,91 +6,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
-
-def _detect_swing_pivots(highs: np.ndarray, lows: np.ndarray, window: int = 3):
-    """
-    Detect fractal swing highs and lows using a vectorized window comparison.
-    A swing high at index i means highs[i] >= all highs in [i-window, i+window].
-    A swing low  at index i means lows[i]  <= all lows  in [i-window, i+window].
-    Returns (swing_high_indices, swing_low_indices).
-    """
-    n = len(highs)
-    sh_idx, sl_idx = [], []
-    for i in range(window, n - window):
-        is_sh = all(highs[i] >= highs[i - j] for j in range(1, window + 1)) and \
-                all(highs[i] >= highs[i + j] for j in range(1, window + 1))
-        is_sl = all(lows[i]  <= lows[i  - j] for j in range(1, window + 1)) and \
-                all(lows[i]  <= lows[i  + j] for j in range(1, window + 1))
-        if is_sh:
-            sh_idx.append(i)
-        if is_sl:
-            sl_idx.append(i)
-    return sh_idx, sl_idx
-
-
-def _pick_xabcd_pivots(sh_idx, sl_idx, highs, lows, n_bars):
-    """
-    From detected swing highs and lows, pick 5 alternating pivots (X, A, B, C, D)
-    for XABCD harmonic pattern overlay. Returns (indices, prices) for X,A,B,C,D.
-    Falls back to fixed positions if insufficient swing points are detected.
-    """
-    # Build combined list of (bar_index, type, price), sorted by bar index
-    all_pivots = sorted(
-        [(i, "H", highs[i]) for i in sh_idx] +
-        [(i, "L", lows[i])  for i in sl_idx],
-        key=lambda x: x[0]
-    )
-
-    # Select 5 alternating pivots from the most recent end
-    pivot_seq = []
-    last_type = None
-    for idx, ptype, val in reversed(all_pivots):
-        if ptype != last_type:
-            pivot_seq.insert(0, (idx, ptype, val))
-            last_type = ptype
-        if len(pivot_seq) >= 5:
-            break
-
-    if len(pivot_seq) >= 5:
-        return pivot_seq[-5:]  # Return the last 5 alternating pivots
-
-    # Fallback: use evenly-spaced indices if not enough swing points
-    fallback = [
-        (4,          "L", lows[4]),
-        (12,         "H", highs[12]),
-        (20,         "L", lows[20]),
-        (28,         "H", highs[28]),
-        (n_bars - 5, "L", lows[n_bars - 5]),
-    ]
-    return fallback
-
-
-def _identify_harmonic_pattern(xa, ab, bc, cd, direction_is_bull: bool) -> tuple[str, str]:
-    """
-    Identify harmonic pattern type from Fibonacci ratios of swing legs.
-    Returns (pattern_name, direction_label).
-    """
-    if xa < 1e-8:
-        return "ABCD Structure", "Bullish" if direction_is_bull else "Bearish"
-
-    ab_xa = ab / (xa + 1e-8)
-    cd_bc = cd / (bc + 1e-8)
-
-    if 0.50  <= ab_xa <= 0.618 and 1.27  <= cd_bc <= 1.618:
-        name = "Gartley"
-    elif 0.382 <= ab_xa <= 0.50  and 1.618 <= cd_bc <= 2.618:
-        name = "Bat"
-    elif 0.382 <= ab_xa <= 0.618 and 2.24  <= cd_bc <= 3.618:
-        name = "Deep Crab"
-    elif 0.382 <= ab_xa <= 0.618 and 1.618 <= cd_bc <= 2.618:
-        name = "Butterfly"
-    elif 0.618 <= ab_xa <= 0.786 and 1.272 <= cd_bc <= 1.618:
-        name = "Shark"
-    else:
-        name = "ABCD Structure"
-
-    direction = "Bullish" if direction_is_bull else "Bearish"
-    return name, direction
+from xauusd_quant.harmonic_quant_engine import find_harmonic_pattern
 
 
 def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = "output/telegram_signal_chart.png") -> str:
@@ -98,13 +14,12 @@ def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = 
     Generates an authentic XAUUSD Quant TradingView-Style Candlestick Chart:
     - Real Candlestick OHLC bars (Green = Bullish, Red = Bearish)
     - Direction-aware TP/SL/PRZ/Entry levels (SELL: TP below, SL above; BUY: TP above, SL below)
-    - Real XABCD harmonic pattern overlay from fractal swing pivot detection
-    - Fibonacci ratio-based pattern identification (Gartley/Bat/Deep Crab/Butterfly/Shark)
+    - XABCD overlay hanya kalau rasionya cocok (mesin yang sama dengan dashboard: harmonic_quant_engine)
     - Direction-aware Supply/Demand Zone shading
     - Monte Carlo P50 future projection curve
     - Right-side price badges for all key levels
     """
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
     # 1. Dark Theme Configuration
     plt.style.use("dark_background")
@@ -112,7 +27,9 @@ def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = 
     fig.patch.set_facecolor('#0d0e12')
     ax.set_facecolor('#131722')
 
-    plot_df = df.tail(45).copy().reset_index(drop=True)
+    plot_df = df.tail(60).copy()
+    plot_df["time"] = pd.to_datetime(plot_df["time"] if "time" in plot_df.columns else plot_df.index)
+    plot_df = plot_df.reset_index(drop=True)
     n_bars = len(plot_df)
 
     opens  = plot_df["Open"].values
@@ -138,24 +55,22 @@ def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = 
     direction  = mc_results.get("Drift_Direction", "BUY")
 
     if direction == "SELL":
-        tp_level    = curr_close - (2.5 * atr_val)   # TP below price for SELL
+        tp_level    = curr_close - (1.6 * atr_val)   # TP below price for SELL
         sl_level    = curr_close + (1.5 * atr_val)   # SL above price for SELL
-        prz_tp1     = curr_close - (4.0 * atr_val)
-        prz_tp2     = curr_close - (3.2 * atr_val)
-        entry_level = curr_close + (0.5 * atr_val)   # Ideal short entry zone above
-        prz_tp3     = curr_close + (1.0 * atr_val)   # Resistance / PRZ for SELL
+        prz_tp2     = curr_close - (2.5 * atr_val)
+        entry_level = curr_close                      # order pasar, masuk di harga sekarang
+        prz_tp3     = curr_close - (4.0 * atr_val)   # semua TP di sisi untung
         zone_label  = "SUPPLY ZONE"
         zone_bottom = max(highs) - (max(highs) - min(lows)) * 0.22
         zone_top    = max(highs)
         zone_color  = '#2d1b1b'
         zone_text_color = '#f87171'
     else:  # BUY
-        tp_level    = curr_close + (2.5 * atr_val)
+        tp_level    = curr_close + (1.6 * atr_val)
         sl_level    = curr_close - (1.5 * atr_val)
-        prz_tp1     = curr_close + (4.0 * atr_val)
-        prz_tp2     = curr_close + (3.2 * atr_val)
-        entry_level = curr_close - (0.5 * atr_val)
-        prz_tp3     = curr_close - (1.0 * atr_val)
+        prz_tp2     = curr_close + (2.5 * atr_val)
+        entry_level = curr_close
+        prz_tp3     = curr_close + (4.0 * atr_val)
         zone_label  = "DEMAND ZONE"
         zone_bottom = min(lows)
         zone_top    = min(lows) + (max(highs) - min(lows)) * 0.20
@@ -170,58 +85,29 @@ def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = 
     # 4. Draw Direction-aware Zone Box
     ax.axhspan(zone_bottom, zone_top, color=zone_color, alpha=0.6)
     ax.text(n_bars * 0.45, (zone_bottom + zone_top) / 2,
-            f"{zone_label} (${zone_bottom:,.2f} - ${zone_top:,.2f})",
+            f"{zone_label} (\\${zone_bottom:,.2f} - \\${zone_top:,.2f})",
             color=zone_text_color, fontsize=9, fontweight='bold', ha='center', va='center')
 
-    # 5. Real XABCD Harmonic Overlay from Fractal Swing Pivots
-    sh_idx, sl_idx = _detect_swing_pivots(highs, lows, window=3)
-    pivots = _pick_xabcd_pivots(sh_idx, sl_idx, highs, lows, n_bars)
-
-    (x_idx, _, x_p), (a_idx, _, a_p), (b_idx, _, b_p), (c_idx, _, c_p), (d_idx, _, d_p) = pivots
-
-    ax.plot([x_idx, a_idx, b_idx, c_idx, d_idx], [x_p, a_p, b_p, c_p, d_p],
-            color='#f59e0b', linewidth=2.2, linestyle='-', marker='o', markersize=5, label="Harmonic XABCD")
-
-    # Diagonal Fibonacci Projection Lines matching Target Screenshot 141036
-    ax.plot([x_idx, c_idx], [x_p, c_p], color='#38bdf8', linestyle=':', linewidth=1.2, alpha=0.85)
-    ax.plot([a_idx, d_idx], [a_p, d_p], color='#38bdf8', linestyle=':', linewidth=1.2, alpha=0.85)
-    ax.plot([x_idx, d_idx], [x_p, d_p], color='#eab308', linestyle='--', linewidth=1.4, alpha=0.9)
-
-    # Annotate XABCD pivot labels
-    for lbl, xi, xp in [("X", x_idx, x_p), ("A", a_idx, a_p), ("B", b_idx, b_p),
-                         ("C", c_idx, c_p), ("D", d_idx, d_p)]:
-        ax.text(xi, xp, f" {lbl} ", color='#ffffff', fontsize=8.5, fontweight='bold', ha='center',
-                bbox=dict(boxstyle="circle,pad=0.2", facecolor="#f59e0b", edgecolor="none", alpha=0.85))
-
-    # Fibonacci ratio identification & annotations
-    xa = abs(a_p - x_p)
-    ab = abs(b_p - a_p)
-    bc = abs(c_p - b_p)
-    cd = abs(d_p - c_p)
-    direction_is_bull = (d_p < c_p)
-    pattern_name, dir_label = _identify_harmonic_pattern(xa, ab, bc, cd, direction_is_bull)
-
-    fib_score  = plot_df["Harmonic_Fib_Score"].iloc[-1] if "Harmonic_Fib_Score" in plot_df.columns else 0.618
-    ab_xa_val = ab / (xa + 1e-8) if xa > 1e-8 else 0.618
-    bc_ab_val = bc / (ab + 1e-8) if ab > 1e-8 else 1.272
-    cd_bc_val = cd / (bc + 1e-8) if bc > 1e-8 else 1.618
-
-    # Fib ratio labels on diagonal lines
-    ax.text((x_idx + b_idx) / 2, (x_p + b_p) / 2, f"{ab_xa_val:.3f}", color='#f59e0b', fontsize=7.5, fontweight='bold', ha='center')
-    ax.text((a_idx + c_idx) / 2, (a_p + c_p) / 2, f"{bc_ab_val:.3f}", color='#38bdf8', fontsize=7.5, fontweight='bold', ha='center')
-    ax.text((b_idx + d_idx) / 2, (b_p + d_p) / 2, f"{cd_bc_val:.3f}", color='#38bdf8', fontsize=7.5, fontweight='bold', ha='center')
-
-    pattern_lbl = f"PRZ {pattern_name.upper()} {dir_label} ({'W' if direction_is_bull else 'M'})"
-    ax.text((c_idx + d_idx) / 2, (c_p + d_p) / 2 + (atr_val * 0.2), pattern_lbl,
-            color='#f59e0b', fontsize=8, fontweight='bold', ha='center',
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1e293b", edgecolor="#f59e0b", alpha=0.85))
+    # 5. Pola harmonik (digambar hanya kalau rasionya benar-benar cocok)
+    pat = find_harmonic_pattern(plot_df)
+    if pat:
+        piv_t = {int(pd.Timestamp(t).timestamp()): k for k, t in enumerate(plot_df["time"])}
+        xs, ps = [piv_t[p["time"]] for p in pat["points"]], [p["price"] for p in pat["points"]]
+        ax.plot(xs, ps, color='#f59e0b', linewidth=2.2, marker='o', markersize=5, label="Harmonic XABCD")
+        for lbl, xi, xp in zip("XABCD", xs, ps):
+            ax.text(xi, xp, f" {lbl} ", color='#ffffff', fontsize=8.5, fontweight='bold', ha='center',
+                    bbox=dict(boxstyle="circle,pad=0.2", facecolor="#f59e0b", edgecolor="none", alpha=0.85))
+        r = pat["ratios"]
+        for a_, b_, key in ((0, 2, "ab_xa"), (1, 3, "bc_ab"), (2, 4, "cd_bc"), (0, 4, "ad_xa")):
+            ax.plot([xs[a_], xs[b_]], [ps[a_], ps[b_]], color='#38bdf8', linestyle=':', linewidth=1.2, alpha=0.85)
+            ax.text((xs[a_] + xs[b_]) / 2, (ps[a_] + ps[b_]) / 2, f"{r[key]:.3f}", color='#38bdf8', fontsize=7.5, fontweight='bold', ha='center')
+        ax.text((xs[3] + xs[4]) / 2, (ps[3] + ps[4]) / 2 + (atr_val * 0.2), f"{pat['pattern_name'].upper()} {pat['direction']}",
+                color='#f59e0b', fontsize=8, fontweight='bold', ha='center',
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#1e293b", edgecolor="#f59e0b", alpha=0.85))
 
     # 6. Monte Carlo Future Projection Curve
     future_x   = np.linspace(n_bars - 1, n_bars + 12, 20)
-    curve_bend = np.sin(np.linspace(0, np.pi, 20)) * (atr_val * 0.3)
-    if monte_target < curr_close:
-        curve_bend = -curve_bend
-    future_y = np.linspace(curr_close, monte_target, 20) + curve_bend
+    future_y = np.linspace(curr_close, monte_target, 20)
     ax.plot(future_x, future_y, color='#38bdf8', linestyle='--', linewidth=2.5,
             label="Monte Carlo P50 Projection")
 
@@ -236,18 +122,15 @@ def generate_quant_chart(df: pd.DataFrame, mc_results: dict, output_path: str = 
     # 7. Horizontal Level Dashed Lines
     ax.axhline(tp_level,    color='#26a69a', linestyle='--', linewidth=1.2)
     ax.axhline(monte_target, color='#3b82f6', linestyle='--', linewidth=1.2)
-    ax.axhline(curr_close,  color='#ef5350', linestyle=':',  linewidth=1.2)
     ax.axhline(entry_level, color='#eab308', linestyle='--', linewidth=1.2)
     ax.axhline(sl_level,    color='#ef5350', linestyle='--', linewidth=1.2)
 
     # 8. Right-Side Level Badges
     badge_x = n_bars + 0.5
     badges = [
-        ("PRZ TP1", prz_tp1,     "#ef4444"),
         ("PRZ TP2", prz_tp2,     "#ef4444"),
         ("Monte",   monte_target, "#3b82f6"),
         ("TP",      tp_level,    "#26a69a"),
-        ("Close",   curr_close,  "#ef5350"),
         ("Entry",   entry_level, "#eab308"),
         ("PRZ TP3", prz_tp3,     "#a855f7"),
         ("SL",      sl_level,    "#ef4444"),

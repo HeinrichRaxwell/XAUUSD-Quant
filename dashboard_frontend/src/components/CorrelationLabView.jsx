@@ -78,6 +78,7 @@ export default function CorrelationLabView() {
   const assets = ['XAU', 'DXY', 'US10Y', 'SPX', 'EUR', 'JPY'];
 
   const getCellBg = (val) => {
+    if (val === null) return 'transparent';
     if (val === 1.00) return '#242c27';
     if (val < 0) {
       const alpha = Math.min(Math.abs(val) * 0.35, 0.35);
@@ -88,7 +89,7 @@ export default function CorrelationLabView() {
   };
 
   const getCellColor = (val) => {
-    if (val === 1.00) return '#86948a';
+    if (val === null || val === 1.00) return '#86948a';
     if (val < 0) return '#ffb4ab';
     return '#4edea3';
   };
@@ -168,11 +169,11 @@ export default function CorrelationLabView() {
                         {rAsset}
                       </td>
                       {assets.map(cAsset => {
-                        const val = liveMatrix[rAsset]?.[cAsset] ?? (rAsset === cAsset ? 1.0 : 0.0);
+                        const val = liveMatrix[rAsset]?.[cAsset] ?? null;
                         return (
                           <td key={cAsset} style={{ padding: '3px' }}>
                             <div
-                              onClick={() => setSelectedCell({ pair: `${rAsset} vs ${cAsset}`, val, status: val < 0 ? 'INVERSE CORRELATION' : 'POSITIVE CORRELATION' })}
+                              onClick={() => setSelectedCell({ pair: `${rAsset} vs ${cAsset}`, val, status: val === null ? 'DATA TIDAK TERSEDIA' : val < 0 ? 'INVERSE CORRELATION' : 'POSITIVE CORRELATION' })}
                               className="font-mono"
                               style={{
                                 height: '42px',
@@ -191,7 +192,7 @@ export default function CorrelationLabView() {
                               onMouseOver={(e) => e.currentTarget.style.borderColor = '#4edea3'}
                               onMouseOut={(e) => e.currentTarget.style.borderColor = '#3c4a42'}
                             >
-                              {val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                              {val === null ? '--' : val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
                             </div>
                           </td>
                         );
@@ -225,7 +226,7 @@ export default function CorrelationLabView() {
                 {selectedCell.pair}
               </h3>
               <h2 className="font-mono" style={{ fontSize: '2.2rem', fontWeight: 800, color: selectedCell.val < 0 ? '#ffb4ab' : '#4edea3', marginTop: '8px' }}>
-                {selectedCell.val > 0 ? `+${selectedCell.val.toFixed(2)}` : selectedCell.val.toFixed(2)}
+                {selectedCell.val === null ? '--' : selectedCell.val > 0 ? `+${selectedCell.val.toFixed(2)}` : selectedCell.val.toFixed(2)}
               </h2>
               <span style={{ fontSize: '0.72rem', padding: '2px 8px', borderRadius: '4px', background: 'rgba(78,222,163,0.1)', color: selectedCell.val < 0 ? '#ffb4ab' : '#4edea3' }}>
                 {selectedCell.status}

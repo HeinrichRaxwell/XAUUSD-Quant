@@ -180,12 +180,10 @@ export default function InteractiveQuantChart({ chartData: propChartData, isAnal
         });
 
         // Draw Fibonacci Ratio Labels on Leg Midpoints (Matching Harmonic Patterns.png)
-        const fibRatios = [
-          { p1: pCoords[0], p2: pCoords[2], text: '0.618' }, // X - B
-          { p1: pCoords[1], p2: pCoords[3], text: '0.886' }, // A - C
-          { p1: pCoords[2], p2: pCoords[4], text: '1.618' }, // B - D
-          { p1: pCoords[0], p2: pCoords[4], text: '0.786' }, // X - D
-        ];
+        const legs = { ab_xa: [0, 2], bc_ab: [1, 3], cd_bc: [2, 4], ad_xa: [0, 4] };
+        const fibRatios = (activeData.fib_lines || [])
+          .filter((f) => legs[f.ratio])
+          .map((f) => ({ p1: pCoords[legs[f.ratio][0]], p2: pCoords[legs[f.ratio][1]], text: f.label }));
 
         fibRatios.forEach((ratio) => {
           const midX = (ratio.p1.x + ratio.p2.x) / 2;

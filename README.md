@@ -2,7 +2,7 @@
 
   # QuantOS Quantitative Execution System
 
-  **Institutional-Grade LightGBM Machine Learning & 10,000-Path Stochastic Monte Carlo Framework for Gold (XAUUSD)**
+  **LightGBM & Monte Carlo research framework for Gold (XAUUSD)**
 
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
   [![Python: 3.10+](https://img.shields.io/badge/Python-3.10+-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
@@ -16,28 +16,30 @@
 
 ## 🏛️ Executive Overview
 
-**QuantOS** is an institutional quantitative trading terminal and automated trade execution system engineered specifically for spot Gold (**XAUUSD**). The system integrates supervised machine learning classification, stochastic Monte Carlo drift modeling, automated harmonic pattern identification, and dynamic session-aware risk management into a unified execution framework.
+**QuantOS** is a quantitative trading terminal and automated trade execution system engineered specifically for spot Gold (**XAUUSD**). The system integrates supervised machine learning classification, stochastic Monte Carlo drift modeling, automated harmonic pattern identification, and dynamic session-aware risk management into a unified execution framework.
 
 ---
 
-## 📈 Quantitative Performance & Stress Test Metrics
+## 📈 Backtest Results
 
-### Out-of-Sample Backtest & 10,000-Path Monte Carlo Stress Test
+Real Exness XAUUSDm ticks, 2016 to 24 Dec 2026, real spread, walk-forward (the model is always trained on the past and measured on later bars). Profit factor below 1 means a loss.
 
-| Metric | Out-of-Sample Backtest | 10,000-Path Monte Carlo Stress Test |
-| :--- | :--- | :--- |
-| **Win Rate (%)** | **61.05%** | **60.85%** |
-| **Profit Factor** | **3.10** | **3.08** |
-| **Total Return (%)** | **+117.43%** | **Median: +115.80%** |
-| **Max Drawdown (%)** | **2.97%** | **P95 Max DD: 8.57%** |
-| **Sharpe Ratio** | **9.81** | **9.75** |
-| **Risk of Ruin (%)** | **0.00%** | **0.00% (Zero Ruin Risk)** |
+| Version | M15 | M30 | H1 | H4 |
+| :--- | :---: | :---: | :---: | :---: |
+| Old version (`main`), threshold 0.65 | 0.83 | 0.87 | 0.86 | 0.85 |
+| Old version, zero spread | 0.97 | 0.98 | 0.95 | 0.93 |
+| This version, threshold 0.65 (trades) | 1.45 (47) | 0.93 (40) | 1.10 (76) | 0.53 (10) |
+| This version, threshold 0.60 (trades) | 1.08 (322) | 0.79 (213) | 1.49 (383) | 1.23 (73) |
+
+**No version has a proven edge.** The best row (H1, 0.60) has a daily t-statistic of 1.05, lost money in 6 of 10 years, and earned all of its net profit in the 2025-2026 gold rally. None of 432 pre-registered variants passed the test. Do not trade this with real money.
+
+> The table that used to be here (61.05% win rate, +117.43%, Sharpe 9.81, labelled "Out-of-Sample") was measured on the same H1 bars the model was trained on, so it said nothing about future performance. Details: [`docs/PERBAIKAN_RUMUS_2026-12-27.md`](docs/PERBAIKAN_RUMUS_2026-12-27.md).
 
 ---
 
-## 📋 Full Verified Execution Log & Multi-Session Order History
+## 📋 Sample of Winning Trades
 
-Historical trade execution records generated across multiple trading sessions by the **QuantOS ML Engine**:
+This list contains only winning trades and is **not** a complete record: five orders from 27 July 2026 logged in `output/trading_history.csv` are missing from it. Do not read it as a win rate.
 
 | Type | Volume | Entry Price | Realized PnL | Execution Tag | Session Timestamp |
 | :---: | :---: | :---: | :---: | :--- | :---: |
@@ -68,22 +70,20 @@ Historical trade execution records generated across multiple trading sessions by
 
 ### 1. Machine Learning Signal Engine (LightGBM)
 - **Classifier**: Multi-class LightGBM gradient boosting model configured for 3-class probability estimation (`BUY`, `SELL`, `NEUTRAL`).
-- **Feature Space**: 40+ quantitative indicators including Wilder ATR swings, RSI momentum vectors, Bollinger Band percentile channels, Volume Delta, and macro yield differentials (DXY & US10Y correlations).
-- **Confluence Thresholding**: Trades execute when directional confidence meets or exceeds configurable probability gates ($\ge 60\%$).
+- **Feature Space**: 47 causal features (trend, momentum, volatility, candle and swing patterns), scaled by ATR. No macro inputs: the old DXY/US10Y columns were derived from the gold price itself.
+- **Confluence Thresholding**: Trades execute when the win probability passes the threshold (default 65%) and the SL/TP break-even probability, and the 100-bar drift points the same way.
 
 ### 2. Stochastic Monte Carlo Drift Engine
-- **Model**: Geometric Brownian Motion (GBM) running 10,000 empirical price path simulations per evaluation cycle.
-- **Metrics**: Computes drift direction alongside non-parametric target boundaries ($P_{10}$, $P_{50}$, $P_{90}$) and Value-at-Risk ($VaR_{95}$) stress metrics.
+- **Model**: Geometric Brownian Motion (GBM) fitted to the last 100 log-returns, with exact lognormal quantiles.
+- **Metrics**: Drift direction with its t-statistic, probability of a higher close, $P_{10}$/$P_{50}$/$P_{90}$, and block-bootstrap $VaR_{95}$, drawdown and ruin from the trade log.
 
-### 3. Session-Aware Risk & Trailing Stop Engine
-- **Session Liquidity Protection**: Dynamically expands volatility buffers ($2.0\times\text{ATR}$) during high-liquidity London/New York session overlaps (14:00 - 02:00 WIB) to mitigate market noise.
-- **Continuous Scaling Ratchet**: 
-  - **Tier 1 ($50\text{ pips}$ / $+\$5.00$)**: Locks $+\$2.50$ ($+25\text{ pips}$) profit buffer.
-  - **Tier 2 ($100+\text{ pips}$ / $+\$10.00+$)**: Maintains a fixed $50\text{ pips}$ ($+\$5.00$) trailing buffer behind running price for continuous profit scaling.
+### 3. Risk & Trailing Stop Engine
+- **Position size**: risk % of balance divided by the stop distance, using the broker's tick value (works for Standard and Cent accounts). Rounded down; no trade if even the minimum lot risks more than `--max-risk`.
+- **Ratchet**: price moves +$5 → stop locks +$2.50, +$10 → +$7, +$15 → +$12, whatever the lot size.
 
 ### 4. Geometric Harmonic Pattern Recognition
 - **Engine**: Automated detection for 8 PineScript v5-standard harmonic structures (Gartley, Bat, Alt Bat, Butterfly, Crab, Deep Crab, Cypher, Shark).
-- **Geometry Matching**: Evaluates exact vertex ratios ($X, A, B, C, D$) across primary Fibonacci retracement levels ($0.618$, $0.786$, $0.886$, $1.618$).
+- **Geometry Matching**: All leg ratios must fit the pattern within tolerance; otherwise no pattern is reported.
 
 ---
 
@@ -99,7 +99,7 @@ Historical trade execution records generated across multiple trading sessions by
                         ▼                                                 ▼
           ┌───────────────────────────┐                     ┌───────────────────────────┐
           │  LightGBM Feature Engine  │                     │ Stochastic Monte Carlo    │
-          │  (Wilder Swings, RSI, FVG)│                     │ (10,000 GBM Path Model)   │
+          │  (Wilder Swings, RSI, FVG)│                     │ (100-bar GBM Drift)       │
           └─────────────┬─────────────┘                     └─────────────┬─────────────┘
                         │                                                 │
                         └────────────────────────┬────────────────────────┘
@@ -107,7 +107,7 @@ Historical trade execution records generated across multiple trading sessions by
                                                  ▼
                                 ┌───────────────────────────────────┐
                                 │      Confluence Filter Gate       │
-                                │   (Probability >= 60% & P50 Sync) │
+                                │   (Probability >= 65% & Drift Sync) │
                                 └────────────────┬──────────────────┘
                                                  │
                         ┌────────────────────────┴────────────────────────┐
@@ -135,13 +135,15 @@ XAUUSD-Quant/
 ├── xauusd_quant/                   # Core Quantitative Library
 │   ├── features.py                 # Feature Engineering Suite
 │   ├── ml_model.py                 # LightGBM Model Architecture & Training
+│   ├── risk.py                     # Lot Sizing & Stop Ratchet (shared live/backtest)
+│   ├── metrics.py                  # Performance Statistics
 │   ├── monte_carlo.py              # Stochastic Monte Carlo Engine
 │   ├── mt5_bridge.py               # Order Management & Trailing Stop Engine
 │   ├── harmonic_quant_engine.py    # Harmonic Geometry Classifier
 │   ├── chart_generator.py          # High-Resolution Signal Chart Renderer
 │   └── telegram_notifier.py        # Telegram Notification Daemon
 │
-└── dashboard_frontend/             # Institutional React Web Dashboard
+└── dashboard_frontend/             # React Web Dashboard
     ├── src/components/             # UI Components & TradingView Widgets
     └── vite.config.js              # Vite Build Configuration
 ```
@@ -188,7 +190,10 @@ Dashboard interface accessible at `http://localhost:5173`.
 ### 4. Execute Continuous Quant Loop
 
 ```bash
-python run_all.py --threshold 0.60 --loop
+python run_all.py --retrain          # train on the latest closed H1 bars, one pass
+python run_all.py --threshold 0.65 --risk 0.01 --loop
+python main.py --timeframe M30       # walk-forward backtest (M15, M30, H1, H4, D1)
+python -m pytest tests               # no MT5 needed
 ```
 
 ---

@@ -1,237 +1,133 @@
-import os
-import time
+"""Loop utama: lilin H1 yang sudah tutup -> fitur -> model -> filter arah Monte Carlo -> order dengan lot sesuai risiko."""
 import argparse
 import logging
-import pandas as pd
-import numpy as np
+import os
+import time
 
+from xauusd_quant.backtester import MonteCarloEngine, XauBacktester
+from xauusd_quant.chart_generator import generate_quant_chart
 from xauusd_quant.data_loader import XauDataLoader
 from xauusd_quant.features import FeatureEngineer
 from xauusd_quant.ml_model import XauMLModel
-from xauusd_quant.backtester import XauBacktester, MonteCarloEngine
 from xauusd_quant.mt5_bridge import MT5Bridge
 from xauusd_quant.telegram_notifier import TelegramNotifier
-from xauusd_quant.chart_generator import generate_quant_chart
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("MasterPipeline")
 
 MAGIC_NUMBER = 888111
+SL_ATR, TP_ATR = 1.5, 1.6       # dipakai bersama oleh label model, backtest, dan order live
+TRAIN_BARS = 6000
+LAST_BAR_FILE = "state/last_signal_bar.txt"
 
-def execute_pipeline(prob_threshold: float = 0.65, verbose_log: bool = True):
+
+def last_handled_bar() -> str:
+    if not os.path.exists(LAST_BAR_FILE):
+        return ""
+    with open(LAST_BAR_FILE) as f:
+        return f.read().strip()
+
+
+def mark_handled(bar: str):
+    os.makedirs("state", exist_ok=True)
+    with open(LAST_BAR_FILE, "w") as f:
+        f.write(bar)
+
+
+def get_model(threshold: float, retrain: bool = False) -> XauMLModel:
+    """Model tersimpan, atau latih baru dari data yang ada."""
+    model = XauMLModel(prob_threshold=threshold, sl_mult=SL_ATR, tp_mult=TP_ATR)
+    if retrain or not model.is_trained:
+        feats = FeatureEngineer().add_features(XauDataLoader().fetch_data(count=TRAIN_BARS))
+        model.train(*model.prepare_data(feats))
+    return model
+
+
+def report(model: XauMLModel, feats, balance: float):
+    """Backtest HANYA di lilin sesudah masa latihan. Lilin latihan tidak pernah dihitung sebagai hasil."""
+    unseen = model.unseen(feats)
+    print("\n" + "=" * 60 + "\n  BACKTEST DI LILIN YANG BELUM PERNAH DILIHAT MODEL\n" + "=" * 60)
+    if len(unseen) < 50:
+        print(f"  Baru {len(unseen)} lilin sejak model dilatih. Belum cukup untuk diukur.\n")
+        return {}
+    unseen = unseen.assign(Signal=model.predict_signals(unseen))
+    trades, m = XauBacktester(initial_balance=balance, atr_multiplier_sl=SL_ATR, atr_multiplier_tp=TP_ATR, trailing=True).run_backtest(unseen)
+    mc = MonteCarloEngine(initial_balance=balance).run_trade_bootstrapping(trades)
+    for k, v in {**{k: v for k, v in m.items() if k != "Equity_Curve"}, **mc.get("Metrics", {})}.items():
+        print(f"  {k:<25}: {v}")
+    if m["Total_Trades"] < 100:
+        print("  Catatan: kurang dari 100 trade, angka di atas masih mudah kebetulan.")
+    print()
+    return mc
+
+
+def execute_pipeline(prob_threshold: float = 0.65, risk_pct: float = 0.01, max_risk_pct: float = 0.03, verbose_log: bool = True):
+    bridge, tele = MT5Bridge(symbol="XAUUSDm", magic_number=MAGIC_NUMBER), TelegramNotifier()
+    if bridge.is_connected:
+        tele.process_incoming_commands(bridge)
+        for pos in bridge.get_bot_active_positions():       # tangga SL dicek tiap putaran, tidak menunggu lilin baru
+            bridge.manage_trailing_stop(pos)
+
+    feats = FeatureEngineer().add_features(XauDataLoader().fetch_data(count=1500))
+    bar = str(feats.index[-1])
+    if bridge.is_connected and bar == last_handled_bar():   # satu keputusan per lilin yang sudah tutup
+        return
+    model = get_model(prob_threshold)
+    mc_engine = MonteCarloEngine()
+    price_mc = mc_engine.run_price_monte_carlo(feats, forecast_bars=10)
+    signal = int(model.predict_signals(feats.tail(1)).iloc[-1])
+    direction = {1: "BUY", -1: "SELL"}.get(signal, "NEUTRAL")
+    logger.info("Lilin %s | ML: %s | arah 100 lilin: %s (t=%.2f)", bar, direction, price_mc["Drift_Direction"], price_mc["Drift_T_Stat"])
     if verbose_log:
-        logger.info(f"==========================================================================")
-        logger.info(f"      XAUUSD ALL-IN-ONE QUANT SIMULATOR & MT5 AUTO-TRADER               ")
-        logger.info(f"      [ML Confidence Threshold: {prob_threshold*100:.0f}% | Dual H1/M15]             ")
-        logger.info(f"==========================================================================")
-
-
-    # 1. Connect MT5 Broker Bridge & Process Telegram Commands
-    mt5 = MT5Bridge(symbol="XAUUSDm", magic_number=MAGIC_NUMBER)
-    tele = TelegramNotifier()
-
-    if not mt5.is_connected:
-        logger.error("[!] Failed to connect to MT5 Broker. Proceeding in Simulation Mode.")
-
-        is_live_mt5 = False
-        # FIX: Use neutral $100 default, not old hardcoded account balance $71.57
-        acc_info = {"Balance": 100.0, "Equity": 100.0, "Margin": 0, "Margin_Free": 100.0, "Margin_Level": 0}
-    else:
-        is_live_mt5 = True
-        acc_info = mt5.get_account_info()
-        if verbose_log:
-            logger.info(f"[1/5] MT5 Account Connected: #{acc_info.get('Login', 'N/A')} (REAL_MT5)")
-            logger.info(f"      Current Balance: ${acc_info.get('Balance', 0):.2f} USD | Equity: ${acc_info.get('Equity', 0):.2f} USD")
-        
-        # Process Telegram Commands (using persistent offset)
-        cmd_count = tele.process_incoming_commands(mt5)
-        if cmd_count > 0:
-            logger.info(f"       [Telegram Bot] Processed {cmd_count} incoming Telegram slash command(s).")
-
-
-
-    # 2. Ingest 100% REAL Market Data from MT5
-    if verbose_log:
-        logger.info("\n[2/5] Ingesting 100% REAL Market Data from MT5 & Computing Features...")
-    loader = XauDataLoader()
-
-    df_raw = loader.fetch_data(count=1500)
-    
-    if df_raw is None or len(df_raw) < 100:
-        logger.error("Failed to load sufficient real market data.")
+        report(model, feats, bridge.get_account_info()["Balance"])
+        generate_quant_chart(feats, price_mc, output_path="output/telegram_signal_chart.png")
+    if not bridge.is_connected:
+        logger.info("MT5 tidak tersambung: tidak ada order.")
         return
 
-    fe = FeatureEngineer()
-    df_feat = fe.add_features(df_raw)
-    if verbose_log:
-        logger.info(f"      Processed {len(df_feat)} REAL historical bars from MT5.")
+    mark_handled(bar)
+    if signal == 0 or direction != price_mc["Drift_Direction"]:
+        logger.info("Tidak masuk: peluang di bawah ambang atau arahnya tidak sejalan.")
+        return
+    held = bridge.get_bot_active_positions()
+    if any((p["type"] == 0) == (signal == 1) for p in held):
+        return                                               # sudah punya posisi searah
+    for p in held:                                           # posisi berlawanan: tutup dulu, dan pastikan benar-benar tertutup
+        if not bridge.close_position(p["ticket"]):
+            logger.error("Posisi #%s gagal ditutup, jadi posisi baru dibatalkan.", p["ticket"])
+            return
+        tele.send_message(f"Posisi #{p['ticket']} ditutup karena sinyal berbalik (PnL {p['profit']:+.2f}).")
 
-    # 3. ML Model Signal Prediction & Retraining
-    if verbose_log:
-        logger.info(f"\n[3/5] Online Retraining LightGBM Model (Threshold >= {prob_threshold*100:.0f}%)...")
-    ml_model = XauMLModel(forward_bars=5, prob_threshold=prob_threshold, model_dir="models")
-    
-    try:
-        df_feat["Signal"] = ml_model.predict_signals(df_feat)
-    except Exception:
-        X_tr, y_tr = ml_model.prepare_data(df_feat)
-        ml_model.train(X_tr, y_tr)
-        df_feat["Signal"] = ml_model.predict_signals(df_feat)
+    a = float(feats["ATR"].iloc[-1])
+    lot = bridge.lot_for_risk(SL_ATR * a, risk_pct, max_risk_pct)
+    if lot <= 0:
+        logger.warning("Tidak masuk: dengan SL $%.2f, lot minimum pun mempertaruhkan lebih dari %.0f%% saldo.", SL_ATR * a, 100 * max_risk_pct)
+        return
+    logger.info("Order %s %.2f lot, SL $%.2f, TP $%.2f: %s", direction, lot, SL_ATR * a, TP_ATR * a,
+                bridge.execute_trade(direction, lot, SL_ATR * a, TP_ATR * a))
 
-    backtester = XauBacktester(initial_balance=acc_info.get("Balance", 100.0), risk_per_trade=0.01)
-    backtester.generate_signals = lambda df: df
-    trades_df, perf_summary = backtester.run_backtest(df_feat)
-
-    mc_engine = MonteCarloEngine(initial_balance=acc_info.get("Balance", 100.0))
-    mc_results = mc_engine.run_trade_bootstrapping(trades_df, num_simulations=2000)
-
-
-    print("\n============================================================")
-    print("         XAUUSD QUANT & MONTE CARLO ANALYSIS REPORT         ")
-    print("============================================================")
-    print("--- BACKTEST PERFORMANCE METRICS ---")
-    for k, v in perf_summary.items():
-        print(f"  {k:<25}: {v}")
-
-    print("\n--- MONTE CARLO STRESS TEST METRICS (10,000 SIMULATIONS) ---")
-    for k, v in mc_results.items():
-        if k != "Equity_Curves":
-            print(f"  {k:<25}: {v}")
-    print("============================================================\n")
-
-    chart_file = generate_quant_chart(df_feat, mc_results, output_path="output/telegram_signal_chart.png")
-    logger.info(f"      [OK] Monte Carlo Report Chart saved: {os.path.abspath(chart_file)}")
-
-    # 5. Live Market Execution & Automatic Position Reversal (Cut Profit & Switch)
-    if is_live_mt5:
-        logger.info("\n[5/5] Evaluating MT5 Bot Active Positions & Live Market Conditions...")
-        positions = mt5.get_open_positions()
-
-        # Pure Empirical Price Monte Carlo Direction (10,000 Trajectories)
-        price_mc = mc_engine.run_price_monte_carlo(df_feat, forecast_bars=10, num_simulations=10000)
-        curr_price = df_feat["Close"].iloc[-1]
-        p50_price = price_mc["P50_Price"]
-
-        mc_direction = price_mc["Drift_Direction"]
-        logger.info(f"      Pure Empirical Price Monte Carlo Direction: {mc_direction} (P50 Price Target: ${p50_price:,.2f})")
-
-        # ML signal for current bar (used in reversal gate)
-        latest_sig = df_feat["Signal"].iloc[-1]  # 1=BUY>=65%, -1=SELL>=65%, 0=no signal
-        sig_direction = "BUY" if latest_sig == 1 else ("SELL" if latest_sig == -1 else "NEUTRAL")
-
-        # --- Cooldown: Do NOT trade if last trade was < 300 seconds ago ---
-        now_ts = time.time()
-        _TRADE_COOLDOWN_FILE = "state/last_trade_time.txt"
-        last_trade_ts = 0.0
-        try:
-            if os.path.exists(_TRADE_COOLDOWN_FILE):
-                with open(_TRADE_COOLDOWN_FILE, "r") as f:
-                    last_trade_ts = float(f.read().strip())
-        except Exception:
-            last_trade_ts = 0.0
-        trade_cooldown_ok = (now_ts - last_trade_ts) >= 300.0  # 5 minute minimum
-
-        def record_trade_time():
-            os.makedirs("state", exist_ok=True)
-            with open(_TRADE_COOLDOWN_FILE, "w") as f:
-                f.write(str(time.time()))
-
-        # Monitor & Trailing Stop on Active Trades
-        if positions and len(positions) > 0:
-            for pos in positions:
-                ptype = "BUY" if pos["type"] == 0 else "SELL"
-                pnl = pos["profit"]
-                ticket = pos["ticket"]
-                logger.info(f"--------------------------------------------------------------------------")
-                logger.info(f"  [ACTIVE POSITION #{ticket}]: {ptype} {pos['volume']} lot | Floating PnL: ${pnl:+.2f} USD")
-                logger.info(f"--------------------------------------------------------------------------")
-
-                # Trailing Stop Break-Even Check
-                mt5.manage_trailing_stop(pos, df_feat["ATR"].iloc[-1])
-
-                # Position Reversal Logic:
-                # REQUIRES BOTH: (1) Monte Carlo direction flipped AND (2) ML signal agrees AND (3) 5min cooldown
-                if ptype == "SELL" and mc_direction == "BUY" and sig_direction == "BUY" and trade_cooldown_ok:
-                    logger.info(f"🚨 [POSITION REVERSAL] MC=BUY + ML=BUY ({prob_threshold*100:.0f}%+). Closing SELL #{ticket} (PnL: ${pnl:+.2f}) → Switching to BUY...")
-                    if mt5.close_position(ticket):
-                        pnl_str = f"with profit `+${pnl:,.2f} USD`" if pnl >= 0 else f"with loss `-${abs(pnl):,.2f} USD`"
-                        tele.send_message(f"🔄 *POSITION REVERSAL EXECUTED*: Closed SELL Position #{ticket} {pnl_str}. Switching to BUY position!")
-                        time.sleep(0.5)
-                        current_atr = float(df_feat["ATR"].iloc[-1])
-                        sl_dist = round(current_atr * 1.5, 2)
-                        tp_dist = round(current_atr * 1.6, 2)
-                        mt5.execute_trade(signal_type="BUY", lot_size=0.01, sl_pips=sl_dist, tp_pips=tp_dist)
-                        record_trade_time()
-                elif ptype == "SELL" and mc_direction == "BUY" and (sig_direction != "BUY" or not trade_cooldown_ok):
-                    cooldown_msg = f"Cooldown aktif ({300 - int(now_ts - last_trade_ts)}s lagi)" if not trade_cooldown_ok else f"ML Signal: {sig_direction} (bukan BUY)"
-                    logger.info(f"⏸️ [REVERSAL BLOCKED] MC=BUY tapi {cooldown_msg}. Menunggu konfirmasi...")
-
-                elif ptype == "BUY" and mc_direction == "SELL" and sig_direction == "SELL" and trade_cooldown_ok:
-                    logger.info(f"🚨 [POSITION REVERSAL] MC=SELL + ML=SELL ({prob_threshold*100:.0f}%+). Closing BUY #{ticket} (PnL: ${pnl:+.2f}) → Switching to SELL...")
-                    if mt5.close_position(ticket):
-                        pnl_str = f"with profit `+${pnl:,.2f} USD`" if pnl >= 0 else f"with loss `-${abs(pnl):,.2f} USD`"
-                        tele.send_message(f"🔄 *POSITION REVERSAL EXECUTED*: Closed BUY Position #{ticket} {pnl_str}. Switching to SELL position!")
-                        time.sleep(0.5)
-                        current_atr = float(df_feat["ATR"].iloc[-1])
-                        sl_dist = round(current_atr * 1.5, 2)
-                        tp_dist = round(current_atr * 1.6, 2)
-                        mt5.execute_trade(signal_type="SELL", lot_size=0.01, sl_pips=sl_dist, tp_pips=tp_dist)
-                        record_trade_time()
-                elif ptype == "BUY" and mc_direction == "SELL" and (sig_direction != "SELL" or not trade_cooldown_ok):
-                    cooldown_msg = f"Cooldown aktif ({300 - int(now_ts - last_trade_ts)}s lagi)" if not trade_cooldown_ok else f"ML Signal: {sig_direction} (bukan SELL)"
-                    logger.info(f"⏸️ [REVERSAL BLOCKED] MC=SELL tapi {cooldown_msg}. Menunggu konfirmasi...")
-        else:
-            # Open New Position ONLY IF ML Confidence Signal >= 65% AND Aligned with Monte Carlo Direction
-            logger.info(f"      ML Model Signal State: {sig_direction} (Threshold: {prob_threshold*100:.0f}%) | Monte Carlo: {mc_direction}")
-
-            if latest_sig != 0 and sig_direction == mc_direction and trade_cooldown_ok:
-                logger.info(f"🚀 [ENTERING LIVE TRADE] ML Confidence Signal >= {prob_threshold*100:.0f}% & Monte Carlo Aligned: {sig_direction}")
-                # ATR-dynamic SL/TP for new entries
-                current_atr = float(df_feat["ATR"].iloc[-1])
-                sl_dist = round(current_atr * 1.5, 2)
-                tp_dist = round(current_atr * 1.6, 2)
-                logger.info(f"      ATR-Dynamic SL: ${sl_dist:.2f} | TP: ${tp_dist:.2f}")
-                mt5.execute_trade(signal_type=sig_direction, lot_size=0.01, sl_pips=sl_dist, tp_pips=tp_dist)
-                record_trade_time()
-            elif latest_sig != 0 and sig_direction == mc_direction and not trade_cooldown_ok:
-                secs_left = int(300 - (now_ts - last_trade_ts))
-                logger.info(f"⏳ [COOLDOWN ACTIVE] Signal valid ({sig_direction}) tapi cooldown {secs_left}s lagi. Menunggu...")
-            else:
-                logger.info(f"⏸️ [NO TRADE ENTRY] ML Signal Confidence < {prob_threshold*100:.0f}% or Not Aligned with Monte Carlo. Waiting for next candle...")
-
-
-
-    logger.info("==========================================================================")
-    logger.info("   PIPELINE EXECUTED CLEANLY. MONITORING & BOT STATE UPDATED.             ")
-    logger.info("==========================================================================\n")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="XAUUSD Quant Master Pipeline")
-    parser.add_argument("--threshold", type=float, default=0.65, help="ML Signal Confidence Threshold (default: 0.65)")
-    parser.add_argument("--loop", action="store_true", help="Run 24/7 continuous low-latency real-time loop")
-    args = parser.parse_args()
-
-    if args.threshold > 1.0:
-        args.threshold = args.threshold / 100.0
-
-    if args.loop:
-        logger.info(f"[+] Starting 24/7 Real-Time Sub-Second Continuous Execution Loop (ML Threshold: {args.threshold*100:.0f}%)...")
-        last_log_time = 0
-        while True:
-            try:
-                now = time.time()
-                verbose_log = (now - last_log_time >= 60.0)
-                if verbose_log:
-                    last_log_time = now
-                
-                execute_pipeline(prob_threshold=args.threshold, verbose_log=verbose_log)
-                time.sleep(2.0)
-            except KeyboardInterrupt:
-                logger.info("[!] Stopping loop manually.")
-                break
-            except Exception as e:
-                logger.error(f"[!] Error in loop execution: {e}")
-                time.sleep(2.0)
-
-    else:
-        execute_pipeline(prob_threshold=args.threshold)
+    ap = argparse.ArgumentParser(description="XAUUSD Quant Master Pipeline")
+    ap.add_argument("--threshold", type=float, default=0.65, help="Ambang peluang ML (0.65 atau 65)")
+    ap.add_argument("--risk", type=float, default=0.01, help="Risiko per trade, 0.01 = 1%% saldo")
+    ap.add_argument("--max-risk", type=float, default=0.03, help="Batas risiko kalau terpaksa pakai lot minimum")
+    ap.add_argument("--retrain", action="store_true", help="Latih ulang model dari data terbaru dulu")
+    ap.add_argument("--loop", action="store_true", help="Jalan terus")
+    args = ap.parse_args()
+    th = args.threshold / 100.0 if args.threshold > 1.0 else args.threshold
+    if args.retrain:
+        get_model(th, retrain=True)
+    last_log = 0.0
+    while True:
+        try:
+            verbose = time.time() - last_log >= 3600
+            last_log = time.time() if verbose else last_log
+            execute_pipeline(th, args.risk, args.max_risk, verbose_log=verbose or not args.loop)
+        except KeyboardInterrupt:
+            break
+        except Exception:
+            logger.exception("Kesalahan di loop")
+        if not args.loop:
+            break
+        time.sleep(2.0)
